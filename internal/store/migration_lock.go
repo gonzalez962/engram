@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -13,7 +14,7 @@ import (
 // variable (not a constant) so tests can shorten the timeout path.
 var migrationLockTimeout = 60 * time.Second
 
-// acquireMigrationLock takes an exclusive advisory lock on path and returns
+// acquireMigrationLockContext takes an exclusive advisory lock on path and returns
 // a function that releases it. It serializes whole processes around the
 // migration suite and the startup repair so that the destructive
 // check-then-act rebuilds inside migrate() can never run twice concurrently
@@ -26,16 +27,28 @@ var migrationLockTimeout = 60 * time.Second
 //
 // The lock file is deliberately left in place after unlock: unlinking it
 // would open a race where a third process re-creates the path and locks a
-// different inode/file object, defeating the exclusion.
-func acquireMigrationLock(path string) (func(), error) {
-	return acquireMigrationLockContext(context.Background(), path)
+// different inode/file object, defeating the exclusion. Cancellation closes
+// only this waiter's descriptor.
+func acquireMigrationLockContext(ctx context.Context, path string) (func(), error) {
+	return acquireMigrationLockOnContention(ctx, path, nil)
 }
 
-// acquireMigrationLockContext is synchronous: cancellation closes only this
-// waiter's descriptor, never the holder's lock or work in another goroutine.
-func acquireMigrationLockContext(ctx context.Context, path string) (func(), error) {
+func acquireMigrationLockOnContention(ctx context.Context, path string, onContention func()) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	trace := startupTraceFrom(ctx)
+	var phase string
+	if trace != nil {
+		switch filepath.Base(path) {
+		case ".instance-id.lock":
+			phase = "advisory-instance-id"
+		case ".migrate.lock":
+			phase = "advisory-migration"
+		default:
+			phase = "advisory-other"
+		}
+		trace.Mark(phase + "-open")
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
@@ -44,6 +57,7 @@ func acquireMigrationLockContext(ctx context.Context, path string) (func(), erro
 
 	deadline := time.Now().Add(migrationLockTimeout)
 	backoff := 10 * time.Millisecond
+	reportedRetry := false
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = f.Close()
@@ -60,17 +74,32 @@ func acquireMigrationLockContext(ctx context.Context, path string) (func(), erro
 				_ = f.Close()
 				return nil, err
 			}
+			if trace != nil {
+				trace.Mark(phase + "-acquired")
+			}
 			return func() {
 				_ = unlockMigrationFile(f)
 				_ = f.Close()
 			}, nil
 		}
+		if trace != nil && !reportedRetry {
+			trace.Mark(phase + "-retrying")
+			reportedRetry = true
+		}
 		if time.Now().After(deadline) {
+			if trace != nil {
+				trace.Mark(phase + "-timeout")
+			}
 			_ = f.Close()
 			return nil, fmt.Errorf(
 				"timed out after %s waiting for migration lock %s — another engram process appears to be holding it; check for a stuck engram process (and terminate it) before retrying",
 				migrationLockTimeout, path,
 			)
+		}
+		if onContention != nil {
+			onContention()
+			onContention = nil
+			continue
 		}
 		timer := time.NewTimer(backoff)
 		select {

@@ -64,16 +64,16 @@ func (cs *CloudStore) dashboardScope(registered []string) dashboardDeploymentSco
 // loadRegisteredDashboardProjects returns the projects registered by an admin
 // in cloud_project_controls. Those names are stored in canonical
 // NormalizeProjectGrant form by CreateProjectWithGrantAndAudit.
-func (cs *CloudStore) loadRegisteredDashboardProjects() ([]string, error) {
+func (cs *CloudStore) loadRegisteredDashboardProjects(ctx context.Context) ([]string, error) {
 	if cs == nil || cs.db == nil {
 		return nil, fmt.Errorf("cloudstore: not initialized")
 	}
-	rows, err := cs.db.QueryContext(context.Background(), `SELECT project FROM cloud_project_controls ORDER BY project`)
+	rows, err := cs.db.QueryContext(ctx, `SELECT project FROM cloud_project_controls ORDER BY project`)
 	if err != nil {
 		return nil, fmt.Errorf("cloudstore: dashboard query registered projects: %w", err)
 	}
 	defer rows.Close()
-	projects := make([]string, 0)
+	var projects []string
 	for rows.Next() {
 		var project string
 		if err := rows.Scan(&project); err != nil {
@@ -98,8 +98,9 @@ func projectSyncControlsFromNames(names []string) []ProjectSyncControl {
 	return controls
 }
 
-// withRegisteredProjectNames adapts a slice of project names to withRegisteredProjects.
+// withRegisteredProjectNames attaches the registry snapshot and materializes empty projects.
 func (m dashboardReadModel) withRegisteredProjectNames(registered []string) dashboardReadModel {
+	m.registeredProjects = registered
 	return m.withRegisteredProjects(projectSyncControlsFromNames(registered))
 }
 

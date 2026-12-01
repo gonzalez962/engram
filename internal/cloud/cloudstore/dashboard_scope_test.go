@@ -2,8 +2,14 @@ package cloudstore
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
+	"io"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
 )
@@ -193,10 +199,87 @@ func TestDashboardStoreForProjectsHonorsRegisteredProjectsInDeploymentScope(t *t
 	}
 }
 
+func TestDashboardWildcardSubmittersRespectDeploymentScope(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		allowlist  []string
+		wantChunks int
+	}{
+		{name: "restricted", allowlist: []string{"project-a", "inventory-missing"}, wantChunks: 2},
+		{name: "unset", wantChunks: 3},
+		{name: "explicit wildcard", allowlist: []string{"*"}, wantChunks: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := sql.OpenDB(dashboardSubmitterScopeConnector{})
+			t.Cleanup(func() { _ = db.Close() })
+			store := &CloudStore{db: db}
+			store.SetDashboardAllowedProjects(tc.allowlist)
+			store.dashboardReadModel = dashboardPrincipalReadModel().withRegisteredProjectNames([]string{"project-b"})
+			store.dashboardReadModelOK = true
+			view, err := store.DashboardStoreForProjectsContext(t.Context(), []string{"*"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := view.ListAuthenticatedChunkSubmitters(t.Context())
+			if err != nil || len(rows) != 1 || rows[0].Chunks != tc.wantChunks || rows[0].Projects != tc.wantChunks {
+				t.Fatalf("submitters = %+v, err = %v; want one submitter with %d chunks in %d projects", rows, err, tc.wantChunks, tc.wantChunks)
+			}
+			if _, err := view.ProjectDetail("inventory-missing"); !errors.Is(err, ErrDashboardProjectForbidden) {
+				t.Fatalf("wildcard detail not in inventory must remain forbidden, got %v", err)
+			}
+		})
+	}
+}
+
+// The driver exercises the scope passed through database/sql without requiring Postgres.
+// It models a submitter with one chunk in each of two visible and one hidden project.
+type dashboardSubmitterScopeConnector struct{ driver.Connector }
+
+func (dashboardSubmitterScopeConnector) Connect(context.Context) (driver.Conn, error) {
+	return dashboardSubmitterScopeConn{}, nil
+}
+
+type dashboardSubmitterScopeConn struct{ driver.Conn }
+
+func (dashboardSubmitterScopeConn) Close() error                             { return nil }
+func (dashboardSubmitterScopeConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+func (dashboardSubmitterScopeConn) QueryContext(_ context.Context, _ string, args []driver.NamedValue) (driver.Rows, error) {
+	if len(args) != 2 {
+		return nil, fmt.Errorf("expected two scope arguments, got %v", args)
+	}
+	all, okAll := args[0].Value.(bool)
+	projects, okProjects := args[1].Value.([]string)
+	if !okAll || !okProjects {
+		return nil, fmt.Errorf("unexpected scope argument types: %T, %T", args[0].Value, args[1].Value)
+	}
+	var count int64
+	for _, project := range []string{"project-a", "project-b", "hidden-project"} {
+		if all || slices.Contains(projects, project) {
+			count++
+		}
+	}
+	return &dashboardSubmitterScopeRows{count: count}, nil
+}
+
+type dashboardSubmitterScopeRows struct{ count int64 }
+
+func (*dashboardSubmitterScopeRows) Columns() []string {
+	return []string{"id", "display_name", "username", "chunks", "projects", "last_chunk_at"}
+}
+func (*dashboardSubmitterScopeRows) Close() error { return nil }
+func (r *dashboardSubmitterScopeRows) Next(dest []driver.Value) error {
+	if r.count == 0 {
+		return io.EOF
+	}
+	copy(dest, []driver.Value{int64(1), "Test Submitter", "tester", r.count, r.count, time.Unix(0, 0)})
+	r.count = 0
+	return nil
+}
+
 func TestNormalizeDashboardProjectFailsClosedWhenRegistryIsUnavailable(t *testing.T) {
 	store := &CloudStore{
 		dashboardAllowedScopes: map[string]struct{}{"project-a": {}},
-		dashboardReadModelLoad: func() (dashboardReadModel, error) { return dashboardReadModel{}, errors.New("db down") },
+		dashboardReadModelLoad: func(context.Context) (dashboardReadModel, error) { return dashboardReadModel{}, errors.New("db down") },
 	}
 	if _, err := store.normalizeDashboardProject("project-a"); err != nil {
 		t.Fatalf("expected allowlisted project to resolve without the registry, got %v", err)

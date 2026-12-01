@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
@@ -27,7 +28,7 @@ type CloudStore struct {
 	dashboardReadModel      dashboardReadModel
 	dashboardReadModelOK    bool
 	dashboardReadModelDirty map[string]struct{}
-	dashboardReadModelLoad  func() (dashboardReadModel, error)
+	dashboardReadModelLoad  func(context.Context) (dashboardReadModel, error)
 	// dashboardReadModelGen is bumped by every invalidation; a build only
 	// publishes its result when the generation it started under is current.
 	dashboardReadModelGen   uint64
@@ -39,6 +40,23 @@ var ErrChunkConflict = errors.New("cloudstore: chunk id conflict")
 var ErrSessionIndexHistoricalResolutionRequired = errors.New("cloudstore: session index requires explicit historical resolution")
 
 func New(cfg cloud.Config) (*CloudStore, error) {
+	return NewContext(context.Background(), cfg)
+}
+
+// NewContext opens the Store and initializes its schema and session index.
+func NewContext(ctx context.Context, cfg cloud.Config) (*CloudStore, error) {
+	store, err := openCloudStore(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.migrate(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func openCloudStore(ctx context.Context, cfg cloud.Config) (*CloudStore, error) {
 	dsn := strings.TrimSpace(cfg.DSN)
 	if dsn == "" {
 		return nil, fmt.Errorf("cloudstore: database dsn is required")
@@ -47,18 +65,13 @@ func New(cfg cloud.Config) (*CloudStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cloudstore: open postgres: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
+	if err := db.PingContext(pingCtx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("cloudstore: ping postgres: %w", err)
 	}
-	store := &CloudStore{db: db}
-	if err := store.migrate(context.Background()); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return store, nil
+	return &CloudStore{db: db}, nil
 }
 
 func (cs *CloudStore) Close() error {
@@ -268,9 +281,9 @@ func (cs *CloudStore) WriteChunk(ctx context.Context, project, chunkID, createdB
 
 	counts := summarizeChunk(payload)
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO cloud_chunks (project_name, chunk_id, created_by, client_created_at, payload, sessions_count, observations_count, prompts_count)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		project, strings.TrimSpace(chunkID), strings.TrimSpace(createdBy), originCreatedAt, payload, counts.sessions, counts.observations, counts.prompts)
+		INSERT INTO cloud_chunks (project_name, chunk_id, created_by, client_created_at, payload, sessions_count, observations_count, prompts_count, submitted_by_principal_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		project, strings.TrimSpace(chunkID), strings.TrimSpace(createdBy), originCreatedAt, payload, counts.sessions, counts.observations, counts.prompts, managedChunkSubmitter(ctx))
 	if err != nil {
 		if isUniqueViolation(err) {
 			conflictErr := cs.resolveChunkConflict(ctx, project, chunkID, payload)
@@ -351,10 +364,10 @@ type chunkSessionIndexer interface {
 }
 
 func (cs *CloudStore) indexChunkSessionsWith(ctx context.Context, execer chunkSessionIndexer, project string, payload []byte) error {
-	sessionIDs := collectSessionIDsFromPayload(payload)
-	if len(sessionIDs) == 0 {
-		return nil
-	}
+	return indexSessionIDs(ctx, execer, project, collectSessionIDsFromPayload(payload))
+}
+
+func indexSessionIDs(ctx context.Context, execer chunkSessionIndexer, project string, sessionIDs map[string]struct{}) error {
 	for sessionID := range sessionIDs {
 		if _, err := execer.ExecContext(ctx,
 			`INSERT INTO cloud_project_sessions (project_name, session_id) VALUES ($1, $2) ON CONFLICT (project_name, session_id) DO NOTHING`,
@@ -559,14 +572,22 @@ func (cs *CloudStore) backfillProjectSessionsFromChunks(ctx context.Context) err
 			}
 			knownByProject[project] = known
 		}
-		for sessionID := range collectSessionIDsFromPayload(payload) {
-			if sessionID != strings.TrimSpace(sessionID) {
-				if _, exists := known[sessionID]; !exists {
-					return fmt.Errorf("%w: project %q session_id %q has no exact index entry", ErrSessionIndexHistoricalResolutionRequired, project, sessionID)
-				}
+		// Unreadable historical chunks supply no session IDs.
+		chunk, _ := engramsync.DecodeHistoricalChunk(payload)
+		sessionIDs := collectSessionIDs(chunk)
+		// KnownSessionIDs trims its project argument. Only an exact project
+		// match proves the row already exists under the stored project name.
+		exactProject := project == strings.TrimSpace(project)
+		for sessionID := range sessionIDs {
+			_, indexed := known[sessionID]
+			if !indexed && sessionID != strings.TrimSpace(sessionID) {
+				return fmt.Errorf("%w: project %q session_id %q has no exact index entry", ErrSessionIndexHistoricalResolutionRequired, project, sessionID)
+			}
+			if indexed && exactProject {
+				delete(sessionIDs, sessionID)
 			}
 		}
-		if err := cs.indexChunkSessions(ctx, project, payload); err != nil {
+		if err := indexSessionIDs(ctx, cs.db, project, sessionIDs); err != nil {
 			return fmt.Errorf("cloudstore: backfill session index row: %w", err)
 		}
 	}
@@ -601,8 +622,15 @@ func collectSessionIDs(chunk engramsync.ChunkData) map[string]struct{} {
 		}
 	}
 	for _, mutation := range chunk.Mutations {
+		if strings.TrimSpace(mutation.Entity) != store.SyncEntitySession {
+			continue
+		}
+		op := strings.TrimSpace(mutation.Op)
+		if op != "" && op != store.SyncOpUpsert {
+			continue
+		}
 		materialized, err := materializeChunkMutation("", mutation)
-		if err != nil || materialized == nil || materialized.Entity != store.SyncEntitySession || materialized.Op != store.SyncOpUpsert {
+		if err != nil || materialized == nil {
 			continue
 		}
 		session, err := sessionFromMaterializedMutation(*materialized)
@@ -675,6 +703,13 @@ func (cs *CloudStore) ReadChunk(ctx context.Context, project, chunkID string) ([
 }
 
 func (cs *CloudStore) migrate(ctx context.Context) error {
+	if err := cs.migrateSchema(ctx); err != nil {
+		return err
+	}
+	return cs.backfillProjectSessionsFromChunks(ctx)
+}
+
+func (cs *CloudStore) migrateSchema(ctx context.Context) error {
 	queries := []string{
 		`CREATE TABLE IF NOT EXISTS cloud_users (
 			id BIGSERIAL PRIMARY KEY,
@@ -742,6 +777,7 @@ func (cs *CloudStore) migrate(ctx context.Context) error {
 			project_name TEXT NOT NULL DEFAULT 'default',
 			chunk_id TEXT NOT NULL,
 			created_by TEXT NOT NULL,
+			submitted_by_principal_id BIGINT REFERENCES cloud_principals(id),
 			client_created_at TIMESTAMPTZ,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			payload JSONB NOT NULL,
@@ -750,6 +786,7 @@ func (cs *CloudStore) migrate(ctx context.Context) error {
 			prompts_count INTEGER NOT NULL DEFAULT 0
 		)`,
 		`ALTER TABLE cloud_chunks ADD COLUMN IF NOT EXISTS project_name TEXT`,
+		`ALTER TABLE cloud_chunks ADD COLUMN IF NOT EXISTS submitted_by_principal_id BIGINT REFERENCES cloud_principals(id)`,
 		`ALTER TABLE cloud_chunks ADD COLUMN IF NOT EXISTS client_created_at TIMESTAMPTZ`,
 		`ALTER TABLE cloud_chunks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
 		`ALTER TABLE cloud_chunks ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb`,
@@ -902,9 +939,6 @@ func (cs *CloudStore) migrate(ctx context.Context) error {
 			return fmt.Errorf("cloudstore: migrate: %w", err)
 		}
 	}
-	if err := cs.backfillProjectSessionsFromChunks(ctx); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -1017,10 +1051,10 @@ func (cs *CloudStore) InsertMutationBatch(ctx context.Context, batch []MutationE
 			createdBy = "unknown"
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO cloud_chunks (project_name, chunk_id, created_by, payload, sessions_count, observations_count, prompts_count)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
+			INSERT INTO cloud_chunks (project_name, chunk_id, created_by, payload, sessions_count, observations_count, prompts_count, submitted_by_principal_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			ON CONFLICT (project_name, chunk_id) DO NOTHING`,
-			chunk.project, chunk.id, createdBy, chunk.payload, chunk.counts.sessions, chunk.counts.observations, chunk.counts.prompts,
+			chunk.project, chunk.id, createdBy, chunk.payload, chunk.counts.sessions, chunk.counts.observations, chunk.counts.prompts, managedChunkSubmitter(ctx),
 		); err != nil {
 			return nil, fmt.Errorf("cloudstore: materialize mutation batch chunk: %w", err)
 		}
@@ -1046,6 +1080,12 @@ func (cs *CloudStore) InsertMutationBatch(ctx context.Context, batch []MutationE
 const mutationBackfillChunkSize = 100
 
 func (cs *CloudStore) BackfillMutationChunks(ctx context.Context, project string, apply bool) (MutationChunkBackfillReport, error) {
+	return cs.BackfillMutationChunksWithProgress(ctx, project, apply, nil)
+}
+
+// BackfillMutationChunksWithProgress reports completed reads per phase while
+// retaining the same repair plan and transaction as BackfillMutationChunks.
+func (cs *CloudStore) BackfillMutationChunksWithProgress(ctx context.Context, project string, apply bool, progress func(phase string, rows int)) (MutationChunkBackfillReport, error) {
 	if cs == nil || cs.db == nil {
 		return MutationChunkBackfillReport{}, fmt.Errorf("cloudstore: not initialized")
 	}
@@ -1055,50 +1095,21 @@ func (cs *CloudStore) BackfillMutationChunks(ctx context.Context, project string
 	}
 
 	report := MutationChunkBackfillReport{Project: project, Applied: apply}
-	materialized, err := cs.existingChunkMutationSignatures(ctx, project)
+	materialized, err := existingChunkMutationSignaturesWith(ctx, cs.db, project, progress)
 	if err != nil {
 		return MutationChunkBackfillReport{}, err
 	}
 
-	rows, err := cs.db.QueryContext(ctx, `
-		SELECT project, entity, entity_key, op, payload::text
-		FROM cloud_mutations
-		WHERE project = $1
-		ORDER BY seq ASC`, project)
+	missing, err := readMutationChunkBackfillCandidates(ctx, cs.db, project, materialized, &report, progress)
 	if err != nil {
-		return MutationChunkBackfillReport{}, fmt.Errorf("cloudstore: query mutation chunk backfill candidates: %w", err)
-	}
-	defer rows.Close()
-
-	missing := make([]MutationEntry, 0)
-	for rows.Next() {
-		var entry MutationEntry
-		var payload string
-		if err := rows.Scan(&entry.Project, &entry.Entity, &entry.EntityKey, &entry.Op, &payload); err != nil {
-			return MutationChunkBackfillReport{}, fmt.Errorf("cloudstore: scan mutation chunk backfill candidate: %w", err)
-		}
-		if !isChunkMaterializableMutationEntity(entry.Entity) {
-			continue
-		}
-		entry.Payload = json.RawMessage(payload)
-		report.CandidateMutations++
-		sig, err := mutationEntrySignature(entry)
-		if err != nil {
-			report.InvalidMutations++
-			continue
-		}
-		if _, ok := materialized[sig]; ok {
-			report.AlreadyMaterialized++
-			continue
-		}
-		missing = append(missing, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return MutationChunkBackfillReport{}, fmt.Errorf("cloudstore: iterate mutation chunk backfill candidates: %w", err)
+		return MutationChunkBackfillReport{}, err
 	}
 
 	chunks := make([]materializedMutationChunk, 0)
 	for start := 0; start < len(missing); start += mutationBackfillChunkSize {
+		if err := ctx.Err(); err != nil {
+			return MutationChunkBackfillReport{}, fmt.Errorf("cloudstore: plan mutation chunk backfill: %w", err)
+		}
 		end := start + mutationBackfillChunkSize
 		if end > len(missing) {
 			end = len(missing)
@@ -1150,20 +1161,70 @@ func (cs *CloudStore) BackfillMutationChunks(ctx context.Context, project string
 	return report, nil
 }
 
-func (cs *CloudStore) existingChunkMutationSignatures(ctx context.Context, project string) (map[string]struct{}, error) {
-	rows, err := cs.db.QueryContext(ctx, `SELECT payload FROM cloud_chunks WHERE project_name = $1`, project)
+type mutationChunkQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func readMutationChunkBackfillCandidates(ctx context.Context, query mutationChunkQueryer, project string, materialized map[string]struct{}, report *MutationChunkBackfillReport, progress func(phase string, rows int)) ([]MutationEntry, error) {
+	rows, err := query.QueryContext(ctx, `
+		SELECT project, entity, entity_key, op, payload::text
+		FROM cloud_mutations
+		WHERE project = $1
+		ORDER BY seq ASC`, project)
+	if err != nil {
+		return nil, fmt.Errorf("cloudstore: query mutation chunk backfill candidates: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	missing := make([]MutationEntry, 0)
+	var scanned int
+	for rows.Next() {
+		var entry MutationEntry
+		var payload string
+		if err := rows.Scan(&entry.Project, &entry.Entity, &entry.EntityKey, &entry.Op, &payload); err != nil {
+			return nil, fmt.Errorf("cloudstore: scan mutation chunk backfill candidate: %w", err)
+		}
+		if progress != nil {
+			scanned++
+			progress("journal", scanned)
+		}
+		if !isChunkMaterializableMutationEntity(entry.Entity) {
+			continue
+		}
+		entry.Payload = json.RawMessage(payload)
+		report.CandidateMutations++
+		sig, err := mutationEntrySignature(entry)
+		if err != nil {
+			report.InvalidMutations++
+			continue
+		}
+		if _, ok := materialized[sig]; ok {
+			report.AlreadyMaterialized++
+			continue
+		}
+		missing = append(missing, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("cloudstore: iterate mutation chunk backfill candidates: %w", err)
+	}
+	return missing, nil
+}
+
+func existingChunkMutationSignaturesWith(ctx context.Context, query mutationChunkQueryer, project string, progress func(phase string, rows int)) (map[string]struct{}, error) {
+	rows, err := query.QueryContext(ctx, `SELECT payload FROM cloud_chunks WHERE project_name = $1`, project)
 	if err != nil {
 		return nil, fmt.Errorf("cloudstore: query existing chunk mutations: %w", err)
 	}
 	defer rows.Close()
 
 	signatures := make(map[string]struct{})
+	var scanned int
 	for rows.Next() {
 		var payload []byte
 		if err := rows.Scan(&payload); err != nil {
 			return nil, fmt.Errorf("cloudstore: scan existing chunk mutations: %w", err)
 		}
-		chunk, err := parseChunkData(payload)
+		chunk, err := engramsync.DecodeHistoricalChunk(payload)
 		if err != nil {
 			return nil, fmt.Errorf("cloudstore: parse existing chunk mutations: %w", err)
 		}
@@ -1176,6 +1237,10 @@ func (cs *CloudStore) existingChunkMutationSignatures(ctx context.Context, proje
 				return nil, fmt.Errorf("cloudstore: sign existing chunk mutation %s/%s/%s: %w", mutation.Project, mutation.Entity, mutation.EntityKey, err)
 			}
 			signatures[sig] = struct{}{}
+		}
+		if progress != nil {
+			scanned++
+			progress("chunks", scanned)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1330,29 +1395,25 @@ func mutationEntrySignature(entry MutationEntry) (string, error) {
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	doc := engramsync.ChunkData{Mutations: []store.SyncMutation{{
-		Project:   project,
-		Entity:    strings.TrimSpace(entry.Entity),
-		EntityKey: mutationEntityKey(entry.Entity, entry.EntityKey),
-		Op:        strings.TrimSpace(entry.Op),
-		Payload:   string(payload),
-	}}}
-	encoded, err := json.Marshal(doc)
+	mutation, err := chunkcodec.CanonicalizeMutationForProject(store.SyncMutation{
+		Entity:    mutationSignatureText(entry.Entity),
+		EntityKey: mutationSignatureText(entry.EntityKey),
+		Op:        mutationSignatureText(entry.Op),
+		Payload:   mutationSignatureText(string(payload)),
+	}, mutationSignatureText(project))
 	if err != nil {
 		return "", err
 	}
-	canonical, err := chunkcodec.CanonicalizeForProject(encoded, project)
-	if err != nil {
-		return "", err
+	return syncMutationSignature(mutation)
+}
+
+// mutationSignatureText preserves encoding/json's per-byte replacement for
+// malformed legacy strings previously serialized through a chunk.
+func mutationSignatureText(value string) string {
+	if utf8.ValidString(value) {
+		return value
 	}
-	chunk, err := parseChunkData(canonical)
-	if err != nil {
-		return "", err
-	}
-	if len(chunk.Mutations) != 1 {
-		return "", fmt.Errorf("expected one canonical mutation, got %d", len(chunk.Mutations))
-	}
-	return syncMutationSignature(chunk.Mutations[0])
+	return string([]rune(value))
 }
 
 func syncMutationSignature(mutation store.SyncMutation) (string, error) {
@@ -1360,21 +1421,35 @@ func syncMutationSignature(mutation store.SyncMutation) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.Join([]string{
+	fields := [...]string{
 		strings.TrimSpace(mutation.Project),
 		strings.TrimSpace(mutation.Entity),
 		mutationEntityKey(mutation.Entity, mutation.EntityKey),
 		strings.TrimSpace(mutation.Op),
-		normalized,
-	}, "\x00"), nil
+	}
+	size := len(fields) + len(normalized)
+	for _, field := range fields {
+		size += len(field)
+	}
+	var signature strings.Builder
+	signature.Grow(size)
+	for _, field := range fields {
+		signature.WriteString(field)
+		signature.WriteByte(0)
+	}
+	signature.Write(normalized)
+	return signature.String(), nil
 }
 
-func canonicalMutationPayload(payload []byte) (string, error) {
-	payload = normalizeJSON(payload)
-	if !json.Valid(payload) {
-		return "", fmt.Errorf("payload is not valid JSON")
+func canonicalMutationPayload(payload []byte) ([]byte, error) {
+	if normalized, ok := marshalNormalizedJSON(payload); ok {
+		return normalized, nil
 	}
-	return string(payload), nil
+	// Valid JSON numbers outside float64 range retain the original bytes.
+	if !json.Valid(payload) {
+		return nil, fmt.Errorf("payload is not valid JSON")
+	}
+	return payload, nil
 }
 
 // ListMutationsSince returns mutations with seq > sinceSeq, filtered to allowedProjects.
@@ -1473,15 +1548,19 @@ func chunkIDFromPayload(payload []byte) string {
 }
 
 func normalizeJSON(payload []byte) []byte {
+	if normalized, ok := marshalNormalizedJSON(payload); ok {
+		return normalized
+	}
+	return payload
+}
+
+func marshalNormalizedJSON(payload []byte) ([]byte, bool) {
 	var body any
 	if err := json.Unmarshal(payload, &body); err != nil {
-		return payload
+		return nil, false
 	}
 	normalized, err := json.Marshal(body)
-	if err != nil {
-		return payload
-	}
-	return normalized
+	return normalized, err == nil
 }
 
 type chunkSummary struct {

@@ -78,7 +78,7 @@ type CloudServer struct {
 	principalState      principalStateStore
 	adminIdentity       AdminIdentityStore
 	managedHasher       *cloudauth.ManagedTokenHasher
-	dashboardScope      func([]string) (dashboard.DashboardStore, error)
+	dashboardScope      func(context.Context, []string) (dashboard.DashboardStore, error)
 	dashboardSessionKey []byte
 	dashboardAdmin      string
 	port                int
@@ -86,7 +86,6 @@ type CloudServer struct {
 	maxPushBodyBytes    int64
 	mux                 *http.ServeMux
 	syncStatus          dashboard.SyncStatusProvider
-	listenAndServe      func(addr string, handler http.Handler) error
 	// version is the optional running build identifier surfaced in the
 	// dashboard chrome (Layout footer + LoginPage). An empty identifier is
 	// displayed as "version unknown" on both surfaces.
@@ -224,7 +223,6 @@ func New(store ChunkStore, authSvc Authenticator, port int, opts ...Option) *Clo
 			ReasonCode:    constants.ReasonTransportFailed,
 			ReasonMessage: "sync status provider is unavailable",
 		}},
-		listenAndServe: http.ListenAndServe,
 	}
 	if resolver, ok := authSvc.(principalResolver); ok {
 		s.principalAuth = resolver
@@ -242,14 +240,18 @@ func New(store ChunkStore, authSvc Authenticator, port int, opts ...Option) *Clo
 	return s
 }
 
-func (s *CloudServer) Start() error {
-	host := strings.TrimSpace(s.host)
-	if host == "" {
-		host = defaultHost
+func (s *CloudServer) Start(startup *StartupListener) error {
+	addr := cloudListenAddress(s.host, s.port)
+	if startup.addr != addr {
+		return fmt.Errorf("cloud server address %s differs from startup listener %s (bound to %s)", addr, startup.addr, startup.Addr())
 	}
-	addr := fmt.Sprintf("%s:%d", host, s.port)
+	if err := startup.publish(s.Handler()); err != nil {
+		return err
+	}
 	log.Printf("[engram-cloud] listening on %s", addr)
-	return s.listenAndServe(addr, s.Handler())
+	ctx := startup.InitializationContext()
+	<-ctx.Done()
+	return context.Cause(ctx)
 }
 
 func (s *CloudServer) Handler() http.Handler {
@@ -397,9 +399,9 @@ func (s *CloudServer) dashboardStoreForRequest(store dashboard.DashboardStore) f
 		}
 		var view dashboard.DashboardStore
 		if s.dashboardScope != nil {
-			view, err = s.dashboardScope(projects)
+			view, err = s.dashboardScope(r.Context(), projects)
 		} else if cloudStore, ok := s.store.(*cloudstore.CloudStore); ok {
-			view, err = cloudStore.DashboardStoreForProjects(projects)
+			view, err = cloudStore.DashboardStoreForProjectsContext(r.Context(), projects)
 		} else {
 			return nil, errors.New("managed dashboard scoped store is not configured")
 		}
@@ -843,7 +845,7 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.WriteChunk(r.Context(), project, computedChunkID, req.CreatedBy, clientCreatedAt, normalizedData); err != nil {
+	if err := s.store.WriteChunk(managedChunkSubmissionContext(r.Context()), project, computedChunkID, req.CreatedBy, clientCreatedAt, normalizedData); err != nil {
 		if errors.Is(err, cloudstore.ErrChunkConflict) {
 			writeActionableError(w, http.StatusConflict, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodeChunkConflict, fmt.Sprintf("write chunk: %v", err))
 			return

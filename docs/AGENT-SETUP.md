@@ -62,7 +62,9 @@ Install Engram's Pi-native package:
 engram setup pi
 ```
 
-This source version of `engram setup pi` runs `pi install npm:gentle-engram@0.4.1`, then ensures Pi settings contain that package, replacing earlier `0.1.8`, `0.1.11`, `0.1.12`, `0.1.14`, `0.1.15`, `0.1.16`, `0.2.0`, `0.3.0`, and `0.4.0` pins when present. Engram core `3.3.1` uses the same `0.4.1` pin; older core `3.3.0` binaries pin `0.3.0`, so use the explicit manual install below to select `0.4.1` with an older core. Pi agent writes use native `mem_*` tools, not Engram MCP registration. `engram setup pi` does not create or change `mcpServers.engram`. Earlier `0.1.16` `pi-engram init` still registers Engram MCP and must not be used for native-only setup; version `0.2.0` init does not create or change `mcp.json` and warns about an existing `mcpServers.engram` entry. If the Pi agent directory's `mcp.json` already contains `mcpServers.engram`, Go setup warns with its exact path and key; manually remove only that key and restart/reload Pi for the native-only guarantee. Until then native-only agent writes are **not guaranteed**. Other MCP servers are preserved.
+This version of `engram setup pi` installs `npm:gentle-engram@0.8.0`, replaces recognized historical npm pin strings, and preserves custom package entries.
+
+Pi agent writes use native `mem_*` tools. If Pi already has an Engram MCP entry, setup reports the file and key. For native-only writes, remove the `mcpServers.engram` key from that file and restart Pi. Keep the entries for your other MCP servers.
 
 Pi 0.99.0 and later ship built-in MCP (`mcp.json`, `/mcp`, `pi mcp add`); an installed `pi-mcp-adapter` replaces that built-in support, so neither `engram setup pi` nor `pi-engram init` adds it. An existing adapter entry in `settings.json` is left untouched.
 
@@ -70,13 +72,15 @@ For versioned mise installations, setup selects the shim directory from an absol
 
 When [mise](https://mise.jdx.dev/) is detected in `PATH`, `engram setup pi` also auto-pins `npmCommand` in Pi's `settings.json` to `["mise", "exec", "node@<version>", "--", "npm"]`, preventing Node version drift from silently changing which npm root Pi uses. If `npmCommand` already exists in `settings.json`, the existing value is preserved. This step is a no-op when mise is not installed.
 
-Manual equivalent:
+For a manual upgrade of the personal Pi package on Engram 3.7.2, run the following command. Use it when an older native `mem_update` tool is still active and its schema lacks `expected_project`.
 
 ```bash
-pi install npm:gentle-engram@0.4.1
+pi install npm:gentle-engram@0.8.0
 ```
 
-Restart Pi after installation.
+An active `gentle-engram` pin in a trusted project's `.pi/settings.json` can override the personal package. If that project has a plain npm pin, run `pi install --local npm:gentle-engram@0.8.0` from the project directory. For a package entry with custom settings, update its `source` pin and keep the other fields. [Pi package scope](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/docs/packages.md#understand-scope-and-identity)
+
+Restart Pi and check that the native `mem_update` tool exposes `expected_project`. Set it to the observation's existing project when updating.
 
 The package has two paths:
 
@@ -358,7 +362,43 @@ With the Claude plugin, the host `PreToolUse` hook denies Engram write/session t
 
 With bare MCP, add a [Surviving Compaction](#surviving-compaction-recommended) prompt to your `CLAUDE.md` so the agent remembers to use Engram after context resets.
 
-> **Windows note:** Claude Code lifecycle adapters use bash scripts. On Windows, Claude Code runs them through Git Bash (bundled with [Git for Windows](https://gitforwindows.org/)) or WSL. The `PreToolUse` hook for Engram write/session MCP tools is different: it invokes the portable native `engram hook claude-pre-tool-use` transformer. The `UserPromptSubmit` hook automatically switches to a fork-light safe path under Git Bash/MSYS2: the first-prompt ToolSearch still runs, while later save-reminder checks are skipped so prompt submission does not block. If Git Bash itself is blocked by Defender/EDR, the plugin also ships `scripts/user-prompt-submit.ps1` as a native PowerShell fallback for local override/testing. That fallback applies only to `UserPromptSubmit`; the complete plugin setup still requires `jq` and `curl` for its shared Bash hooks. **Option C (Bare MCP)** remains the no-hook fallback and works natively on Windows without any shell dependency. Windows usernames containing spaces (e.g. `C:\Users\John Doe\...`) are supported — all hook commands quote `${CLAUDE_PLUGIN_ROOT}` so the path is passed as a single argument even when it contains spaces.
+> **Windows note:** Claude Code lifecycle adapters use bash scripts. On Windows, Claude Code runs them through Git Bash (bundled with [Git for Windows](https://gitforwindows.org/)) or WSL. For `PreToolUse` on Engram write/session MCP tools, Claude Code launches `engram.exe` from PATH with the arguments `hook` and `claude-pre-tool-use` without starting a shell. The `UserPromptSubmit` hook automatically switches to a fork-light safe path under Git Bash/MSYS2: the first-prompt ToolSearch still runs, while later save-reminder checks are skipped so prompt submission does not block. If Git Bash itself is blocked by Defender/EDR, the plugin also ships `scripts/user-prompt-submit.ps1` as a native PowerShell fallback for local override/testing. That fallback applies only to `UserPromptSubmit`; the complete plugin setup still requires `jq` and `curl` for its shared Bash hooks. **Option C (Bare MCP)** remains the no-hook fallback and works natively on Windows without any shell dependency. Windows usernames containing spaces (e.g. `C:\Users\John Doe\...`) are supported — all hook commands quote `${CLAUDE_PLUGIN_ROOT}` so the path is passed as a single argument even when it contains spaces.
+
+On Windows with a private user-owned Claude profile on local NTFS, opt in to the native first-prompt hook and restart Claude Code. The fresh and GitHub migration flows have been verified with Claude Code 2.1.326.
+
+```powershell
+engram setup claude-code --native-windows-prompt=enable
+```
+
+Enable pins and checks the running Engram executable and selects a complete local variant of the existing user-scope `engram@engram` plugin. Remove any Engram prompt override from Claude's user settings before enabling, including the PowerShell example below. Both commands honor `CLAUDE_CONFIG_DIR`. Run ordinary Claude setup if you also need to register MCP.
+
+If Claude times out while waiting for Engram's `PreToolUse` session check on a slow Windows host, select the extended deadlines and restart Claude Code.
+
+```powershell
+engram setup claude-code --native-windows-prompt=enable --windows-pretooluse=extended
+```
+
+This variant gives Claude 10 seconds to run the pinned hook and gives Engram 7 seconds to confirm the session. The hook still denies the write if it cannot confirm the session within that time. Run the enable command without `--windows-pretooluse` to return to the standard deadlines.
+
+To return the same managed plugin to its Bash hook, run the disable command and restart Claude Code.
+
+```powershell
+engram setup claude-code --native-windows-prompt=disable
+```
+
+Disable leaves user hooks and other settings in place. It can select Bash even if `jq` or `curl` is missing. The Bash hooks still need their usual dependencies to run.
+
+After updating Engram, rerun the command for your desired mode with the new executable and restart Claude Code. Use `enable` to qualify the new native executable or `disable` to refresh the managed Bash bundle from the new build. Ordinary setup keeps the current managed hook selection and pin. If a Claude command times out during managed setup, Engram stops the command and keeps the profile locked until Windows confirms its processes have exited. Windows can take longer to finish pending I/O. Once setup returns, rerun the desired command to reconcile the profile.
+
+If the managed copy of `engram.exe` is missing and the first prompt no longer loads ToolSearch, rerun `enable` from your verified Engram executable and restart Claude Code. Setup recreates the missing copy. If setup reports `pinned Engram core checksum changed`, use `disable` and restart Claude Code to restore the Bash hook. Resolve the discrepancy in the managed copy before enabling native mode again. Setup preserves the mismatched file for inspection.
+
+For Windows provisioning, run the capability check against the exact executable you intend to pin.
+
+```powershell
+& "C:\path\to\engram.exe" hook claude-windows-user-prompt-submit --check
+```
+
+The check returns exit code 0 and `{"hook":"claude-windows-user-prompt-submit","version":1}` on a supported Windows binary. It requires no stdin and creates no session marker or Engram data directory. Provisioning should require both the successful exit and the matching versioned response to qualify the executable. The native action without `--check` accepts Claude's prompt event on stdin and emits the first-prompt ToolSearch bootstrap. The marketplace plugin uses the Bash entry by default.
 
 PowerShell fallback test and local override example:
 

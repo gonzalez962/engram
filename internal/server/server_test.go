@@ -41,8 +41,10 @@ func TestGenerationInvalidationRequestsOneShutdown(t *testing.T) {
 				observedGenerationError, loadServerStats, checkServerReadiness = oldObserved, oldStats, oldReadiness
 			})
 			observedGenerationError = func(*store.Store) error { return store.ErrDatabaseGenerationChanged }
-			checkServerReadiness = func(*store.Store) error { return store.ErrDatabaseGenerationChanged }
-			loadServerStats = func(*store.Store) (*store.Stats, error) { return nil, store.ErrDatabaseGenerationChanged }
+			checkServerReadiness = func(*store.Store, context.Context) error { return store.ErrDatabaseGenerationChanged }
+			loadServerStats = func(*store.Store, context.Context) (*store.Stats, error) {
+				return nil, store.ErrDatabaseGenerationChanged
+			}
 			var requests sync.WaitGroup
 			for i := 0; i < 32; i++ {
 				requests.Add(1)
@@ -83,7 +85,7 @@ func TestTransientHealthFailureDoesNotRequestShutdown(t *testing.T) {
 	}
 	old := checkServerReadiness
 	t.Cleanup(func() { checkServerReadiness = old })
-	checkServerReadiness = func(*store.Store) error { return errors.New("transient") }
+	checkServerReadiness = func(*store.Store, context.Context) error { return errors.New("transient") }
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
 	if rec.Code != 500 || strings.Contains(rec.Body.String(), "transient") {
@@ -445,6 +447,9 @@ func TestHealthReportsVersion(t *testing.T) {
 			}
 			if !response.Capabilities["root_session_resume"] {
 				t.Fatal("/health must advertise root_session_resume")
+			}
+			if !response.Capabilities["runtime_session_conditional_end"] {
+				t.Fatal("/health must advertise runtime_session_conditional_end")
 			}
 			if response.Version != tt.version {
 				t.Fatalf("/health version = %q, want %q", response.Version, tt.version)
@@ -1649,6 +1654,7 @@ func TestCollectionHandlersReportProjectResolutionErrors(t *testing.T) {
 		{name: "recent observations", path: "/observations/recent"},
 		{name: "recent prompts", path: "/prompts/recent"},
 		{name: "search prompts", path: "/prompts/search?q=identity"},
+		{name: "search observations", path: "/search?q=identity"},
 	}
 	resolutionCases := []struct {
 		name              string
@@ -2770,7 +2776,7 @@ func TestStatsRejectsFailedStore(t *testing.T) {
 
 func TestHandleStatsReturnsInternalServerErrorOnLoaderError(t *testing.T) {
 	prev := loadServerStats
-	loadServerStats = func(s *store.Store) (*store.Stats, error) {
+	loadServerStats = func(*store.Store, context.Context) (*store.Stats, error) {
 		return nil, errors.New("stats unavailable")
 	}
 	t.Cleanup(func() {
@@ -2794,7 +2800,7 @@ func TestHandleStatsProjectScopeSkipsGlobalLoader(t *testing.T) {
 		t.Fatalf("create alpha session: %v", err)
 	}
 	previous := loadServerStats
-	loadServerStats = func(*store.Store) (*store.Stats, error) {
+	loadServerStats = func(*store.Store, context.Context) (*store.Stats, error) {
 		return nil, errors.New("global stats should not run")
 	}
 	t.Cleanup(func() { loadServerStats = previous })

@@ -1828,6 +1828,7 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 
 		// Update detRes to reflect normalized project for envelope accuracy
 		detRes.Project = project
+		addImplicitGitProjectAdvisory(s, &detRes)
 		return respondWithProject(detRes, msg, extra), nil
 	}
 }
@@ -2122,6 +2123,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 
 		detRes.Project = project
 		msg := fmt.Sprintf("Prompt saved: %q", truncate(content, 80)) + truncationWarning(truncation)
+		addImplicitGitProjectAdvisory(s, &detRes)
 		return respondWithProject(detRes, msg, map[string]any{"truncation": truncation}), nil
 	}
 }
@@ -2632,6 +2634,7 @@ func handleSessionSummary(s *store.Store, cfg MCPConfig, activity *SessionActivi
 				extra["review_after"] = *obs.ReviewAfter
 			}
 		}
+		addImplicitGitProjectAdvisory(s, &detRes)
 		return respondWithProject(detRes, msg, extra), nil
 	}
 }
@@ -2652,6 +2655,11 @@ func handleSessionStart(s *store.Store, cfg MCPConfig, activity *SessionActivity
 		activity.RecordToolCall(defaultSessionID(project))
 		resolvedDirectory = runtimeSessionDirectory(resolvedDirectory)
 
+		var newImplicitSession bool
+		if detRes.HasImplicitGitProject() {
+			_, err := s.GetSession(id)
+			newImplicitSession = errors.Is(err, sql.ErrNoRows)
+		}
 		if _, err := s.RegisterSessionWithProjectProvenance(id, project, resolvedDirectory, store.SessionOwnershipShared, false, false, captureProjectEvidence(s, detRes, id, "", cfg.DefaultProject), nil); err != nil {
 			if errors.Is(err, store.ErrSessionAlreadyEnded) {
 				result := errorWithMeta(
@@ -2666,6 +2674,9 @@ func handleSessionStart(s *store.Store, cfg MCPConfig, activity *SessionActivity
 		}
 
 		detRes.Project = project
+		if newImplicitSession {
+			addImplicitGitProjectAdvisory(s, &detRes)
+		}
 		return respondWithProject(detRes, fmt.Sprintf("Session %q started for project %q", id, project), nil), nil
 	}
 }
@@ -2757,6 +2768,9 @@ func handleCapturePassive(s *store.Store, cfg MCPConfig, activity *SessionActivi
 		}
 
 		detRes.Project = project
+		if result.Saved > 0 {
+			addImplicitGitProjectAdvisory(s, &detRes)
+		}
 		return respondWithProject(detRes, fmt.Sprintf(
 			"Passive capture complete: extracted=%d saved=%d duplicates=%d",
 			result.Extracted, result.Saved, result.Duplicates,
@@ -3164,12 +3178,8 @@ func resolveWriteProjectWithChoiceAtDirectory(s *store.Store, projectChoice, rea
 			AvailableProjects: res.AvailableProjects,
 		}
 	}
-	if normalized, colliding := normalizedProjectCollisions(res.AvailableProjects, choice); len(colliding) > 1 {
-		return res, &normalizedProjectCollisionError{
-			Name:              choice,
-			Normalized:        normalized,
-			CollidingProjects: colliding,
-		}
+	if err := ambiguousProjectChoiceCollision(res, choice); err != nil {
+		return res, err
 	}
 	provided, valid := false, false
 	if validateToken != nil {
@@ -3280,12 +3290,8 @@ func resolveSaveWriteProjectForSession(s *store.Store, projectChoice string, exp
 				return cwdRes, cwdErr
 			}
 			if errors.Is(cwdErr, projectpkg.ErrAmbiguousProject) {
-				if normalized, colliding := normalizedProjectCollisions(cwdRes.AvailableProjects, trimmedProjectChoice); len(colliding) > 1 {
-					return cwdRes, &normalizedProjectCollisionError{
-						Name:              trimmedProjectChoice,
-						Normalized:        normalized,
-						CollidingProjects: colliding,
-					}
+				if err := ambiguousProjectChoiceCollision(cwdRes, trimmedProjectChoice); err != nil {
+					return cwdRes, err
 				}
 			} else {
 				return cwdRes, cwdErr
@@ -3507,14 +3513,37 @@ func containsProjectChoice(available []string, choice string) bool {
 	return false
 }
 
+func ambiguousProjectChoiceCollision(res projectpkg.DetectionResult, choice string) error {
+	normalized, colliding := normalizedProjectCollisions(res.AvailableProjects, choice)
+	if normalized == "" {
+		return nil
+	}
+	if len(colliding) < 2 {
+		var err error
+		colliding, err = projectpkg.AmbiguousGitChildProjectCollisions(res.Path, normalized)
+		if err != nil {
+			return fmt.Errorf("%w: could not verify colliding Git checkout names", projectpkg.ErrAmbiguousProject)
+		}
+	}
+	if len(colliding) > 1 {
+		return &normalizedProjectCollisionError{
+			Name:              choice,
+			Normalized:        normalized,
+			CollidingProjects: colliding,
+		}
+	}
+	return nil
+}
+
 func normalizedProjectCollisions(candidates []string, choice string) (string, []string) {
 	normalized, _ := store.NormalizeProject(strings.TrimSpace(choice))
 	if normalized == "" {
 		return "", nil
 	}
 
+	// The detector reports one choice per repository. Identical display
+	// choices can name different checkouts and still collide in storage.
 	colliding := make([]string, 0, 2)
-	seen := make(map[string]struct{})
 	for _, candidate := range candidates {
 		trimmed := strings.TrimSpace(candidate)
 		if trimmed == "" {
@@ -3524,10 +3553,6 @@ func normalizedProjectCollisions(candidates []string, choice string) (string, []
 		if candidateNormalized != normalized {
 			continue
 		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
 		colliding = append(colliding, trimmed)
 	}
 	if len(colliding) < 2 {
@@ -3548,7 +3573,7 @@ func resolveAmbiguousChoicePath(ambiguousParent, choice string) string {
 	}
 	matchedPath := ""
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !projectpkg.IsProjectChildDirectory(entry) {
 			continue
 		}
 		// Match the same name shape used by project.DetectProjectFull for
@@ -3637,6 +3662,19 @@ func firstProjectValue(explicit, defaultProject string) string {
 		return value
 	}
 	return ""
+}
+
+// addImplicitGitProjectAdvisory preserves other resolver warnings and runs only
+// after a capture or new session succeeds, so a failure cannot consume it.
+func addImplicitGitProjectAdvisory(s *store.Store, res *projectpkg.DetectionResult) {
+	advisory := res.ImplicitGitProjectCollisionWarning(s.DataDir())
+	if advisory == "" {
+		return
+	}
+	if res.Warning != "" {
+		res.Warning += "\n"
+	}
+	res.Warning += advisory
 }
 
 // respondWithProject wraps a tool result by prepending the project envelope

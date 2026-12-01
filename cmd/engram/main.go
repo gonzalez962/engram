@@ -66,8 +66,10 @@ func init() {
 
 var (
 	storeNew                   = store.New
+	storeNewForLocalStartup    = store.NewWithStartupContext
 	storeDefaultConfig         = store.DefaultConfig
 	newHTTPServer              = server.New
+	listenLocalStartup         = server.ListenLocalStartup
 	startHTTP                  = (*server.Server).Start
 	serveGenerationInvalidated = (*server.Server).GenerationInvalidated
 	serveGenerationError       = (*store.Store).GenerationError
@@ -124,6 +126,8 @@ var (
 	setupAddClaudeCodeAllowlist            = setup.AddClaudeCodeAllowlist
 	setupAddClaudeCodeMemoryWriteAllowlist = setup.AddClaudeCodeMemoryWriteAllowlist
 	setupEnsureClaudeCodeUserMCP           = setup.EnsureClaudeCodeUserMCP
+	setupSetClaudeWindowsNativePrompt      = setup.SetClaudeWindowsNativePrompt
+	setupSetClaudeWindowsExtendedGuard     = setup.SetClaudeWindowsNativePromptWithExtendedGuard
 	setupVerifyClaudeCodeSlim              = setup.VerifyClaudeCodeSlimCapability
 	scanInputLine                          = fmt.Scanln
 
@@ -901,11 +905,18 @@ func main() {
 		return
 	}
 
+	if os.Args[1] == "doctor" && len(os.Args) > 2 && os.Args[2] == "host-session" {
+		cmdDoctorHostSession(cfg, os.Args[3:])
+		return
+	}
+
 	if usesLocalSQLite(os.Args[1:]) {
-		if err := prepareSQLiteTemp(cfg.DataDir); err != nil {
+		release, err := prepareSQLiteTemp(cfg.DataDir)
+		if err != nil {
 			fatal(err)
 			return
 		}
+		defer release()
 	}
 
 	// Migrate orphaned databases that ended up in wrong locations
@@ -1049,10 +1060,41 @@ func cmdServe(cfg store.Config) error {
 	return serveWith(cfg, options)
 }
 
+var localServeTraceEpoch = time.Now()
+
 // serveWith is the shared serving body behind `engram serve` and `engram run`
 // (foreground mode). It owns the store, server, autosync, and signal loop.
 func serveWith(cfg store.Config, options serveOptions) error {
 	var err error
+	var ownedListener net.Listener
+	if options.sessionOwned {
+		ownedListener, err = inheritedOwnedListener()
+		if err != nil {
+			return err
+		}
+		if ownedListener != nil {
+			defer func() { _ = ownedListener.Close() }()
+		}
+	}
+	readyFile, readyToken := os.Getenv("ENGRAM_RUN_READY_FILE"), os.Getenv("ENGRAM_RUN_READY_TOKEN")
+	detachedDaemon := readyFile != "" && readyToken != ""
+	var startup *server.LocalStartup
+	var trace *store.StartupTrace
+	if !options.sessionOwned && options.socketPath == "" && options.port > 0 && !detachedDaemon {
+		if os.Getenv("ENGRAM_STARTUP_PHASES") == "1" {
+			trace = store.NewStartupTrace(os.Stderr, localServeTraceEpoch)
+		}
+		// An already occupied port still takes the normal bind path, which
+		// uses the validated store identity to classify its current owner.
+		trace.Mark("early-bind")
+		startup, _ = listenLocalStartup(options.port)
+		trace.Mark("early-bind-attempted")
+		if startup != nil {
+			defer startup.Close()
+		} else {
+			trace.Mark("early-bind-unavailable")
+		}
+	}
 
 	// Owned EOF cancels startup lock waits as well as serving. Construction
 	// stays synchronous so cleanup cannot race abandoned live store work.
@@ -1062,7 +1104,28 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	var s *store.Store
 	if options.sessionOwned {
 		parentEOF = watchOwnedParent(os.Stdin, cancel)
+		if ownedListener != nil {
+			cfg.DataDir = filepath.Clean(cfg.DataDir)
+			if err := store.ValidateDataDirectory(cfg.DataDir); err != nil {
+				return err
+			}
+			if err := retainOwnedStoreLease(ctx, cfg.DataDir); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil
+				}
+				return err
+			}
+		}
 		s, err = store.NewWithContext(ctx, cfg)
+	} else if startup != nil {
+		trace.Mark("store-open")
+		s, err = storeNewForLocalStartup(trace.Context(startup.Context()), cfg)
+		if cause := context.Cause(startup.Context()); cause != nil {
+			if s != nil {
+				_ = s.Close()
+			}
+			return fmt.Errorf("engram server stopped during initialization: %w", cause)
+		}
 	} else {
 		s, err = storeNew(cfg)
 	}
@@ -1078,15 +1141,21 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	}
 
 	srv := newHTTPServer(s, options.port)
+	if startup != nil {
+		srv.UseLocalStartup(startup)
+	}
 	if options.sessionOwned {
 		srv.SetSessionOwnedToken(os.Getenv("ENGRAM_TOKEN"))
+		if ownedListener != nil {
+			srv.UseSessionOwnedListener(ownedListener)
+		}
 		srv.SetOnReady(func(addr net.Addr) error {
 			select {
 			case <-parentEOF:
 				return fmt.Errorf("session-owned parent closed before readiness")
 			default:
 			}
-			return emitOwnedReadiness(addr, s.InstanceID())
+			return emitOwnedReadiness(addr, s.InstanceID(), ownedListener != nil)
 		})
 	}
 	// Daemon child mode (`engram run -d`): publish the pidfile and the parent
@@ -1094,7 +1163,7 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	// half-started daemon never reports success. The start token is also
 	// reported on /health so pidfile owners can confirm this daemon's
 	// identity before signaling its pid.
-	if readyFile, readyToken := os.Getenv("ENGRAM_RUN_READY_FILE"), os.Getenv("ENGRAM_RUN_READY_TOKEN"); readyFile != "" && readyToken != "" && !options.sessionOwned {
+	if detachedDaemon && !options.sessionOwned {
 		dataDir := cfg.DataDir
 		srv.SetDaemonToken(readyToken)
 		srv.SetOnReady(func(addr net.Addr) error {
@@ -1140,6 +1209,7 @@ func serveWith(cfg store.Config, options serveOptions) error {
 	notifySignals(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals(sigCh)
 	serveResult := make(chan error, 1)
+	trace.Mark("http-dispatch")
 	go func() { serveResult <- startHTTP(srv) }()
 	var terminal, serveErr error
 	select {
@@ -1814,6 +1884,10 @@ func cmdSave(cfg store.Config) {
 	if strings.TrimSpace(projectName) == "" {
 		fatal(errors.New("cannot save without an unambiguous project identity; use --project <name>"))
 		return
+	}
+
+	if advisory := resolved.ImplicitGitProjectCollisionWarning(s.DataDir()); advisory != "" {
+		_, _ = fmt.Fprintln(os.Stderr, advisory)
 	}
 
 	// --org wins when given explicitly; otherwise inherit from the nearest
@@ -3773,6 +3847,10 @@ func cmdSetup(cfg store.Config) {
 		protocolFlag      bool
 		mcpOnly           bool
 		allowMemoryWrites bool
+		nativePrompt      string
+		nativePromptSeen  bool
+		windowsGuard      string
+		windowsGuardSeen  bool
 		slug              string
 		slugSeen          bool
 		extraBareSeen     bool
@@ -3804,6 +3882,14 @@ func cmdSetup(cfg store.Config) {
 			allowMemoryWrites = true
 		case token == "--mcp-only":
 			mcpOnly = true
+		case token == "--native-windows-prompt" || strings.HasPrefix(token, "--native-windows-prompt="):
+			unknownFlagSeen = unknownFlagSeen || nativePromptSeen
+			nativePromptSeen = true
+			nativePrompt = strings.TrimPrefix(token, "--native-windows-prompt=")
+		case token == "--windows-pretooluse" || strings.HasPrefix(token, "--windows-pretooluse="):
+			unknownFlagSeen = unknownFlagSeen || windowsGuardSeen
+			windowsGuardSeen = true
+			windowsGuard = strings.TrimPrefix(token, "--windows-pretooluse=")
 		case strings.HasPrefix(token, "-"):
 			// Unrecognized hyphen-prefixed token: record it but keep
 			// scanning so a --protocol appearing later is still parsed
@@ -3822,6 +3908,31 @@ func cmdSetup(cfg store.Config) {
 	switch {
 	case helpSeen:
 		printSetupUsage()
+		return
+	case nativePromptSeen || windowsGuardSeen:
+		if slug != "claude-code" || mcpOnly || allowMemoryWrites || protocolFlag || extraBareSeen || unknownFlagSeen ||
+			(nativePrompt != "enable" && nativePrompt != "disable") ||
+			(windowsGuardSeen && (nativePrompt != "enable" || windowsGuard != "extended")) {
+			fatal(fmt.Errorf("usage: engram setup claude-code --native-windows-prompt=enable|disable [--windows-pretooluse=extended with enable]"))
+			return
+		}
+		if windowsGuardSeen {
+			if err := setupSetClaudeWindowsExtendedGuard(); err != nil {
+				fatal(err)
+				return
+			}
+			fmt.Println("Claude Code Windows native prompt hook and extended PreToolUse deadline enabled.")
+			return
+		}
+		if err := setupSetClaudeWindowsNativePrompt(nativePrompt == "enable"); err != nil {
+			fatal(err)
+			return
+		}
+		if nativePrompt == "enable" {
+			fmt.Println("Claude Code Windows native prompt hook enabled.")
+		} else {
+			fmt.Println("Claude Code Windows native prompt hook disabled.")
+		}
 		return
 	case allowMemoryWrites && (!slugSeen || slug != "claude-code" || mcpOnly || extraBareSeen || unknownFlagSeen):
 		fatal(fmt.Errorf("--allow-memory-writes requires claude-code and cannot be combined with --mcp-only, unknown flags or extra arguments"))
@@ -3951,6 +4062,12 @@ func printSetupUsage() {
 	fmt.Println("                          Bypasses prompts and auto-mode classification for these tools;")
 	fmt.Println("                          excludes mem_delete and mem_merge_projects. Session checks remain.")
 	fmt.Println("                          Cannot be combined with --mcp-only.")
+	fmt.Println("  --native-windows-prompt=enable|disable")
+	fmt.Println("                          Windows Claude Code only. Select the native prompt hook")
+	fmt.Println("                          or return to Bash in the managed user plugin.")
+	fmt.Println("  --windows-pretooluse=extended")
+	fmt.Println("                          With --native-windows-prompt=enable, allow 10 seconds")
+	fmt.Println("                          for Claude and 7 seconds for Engram session confirmation.")
 	fmt.Println("  --help, -h              Show this help and exit.")
 }
 
