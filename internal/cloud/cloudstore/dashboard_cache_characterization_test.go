@@ -1,6 +1,7 @@
 package cloudstore
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"sync/atomic"
@@ -42,7 +43,7 @@ func characterizationRead(cs *CloudStore, results chan<- characterizationResult)
 func TestDashboardCacheCharacterizationWarmPublicSurfaces(t *testing.T) {
 	model := dashboardPrincipalReadModel()
 	calls := 0
-	cs := &CloudStore{dashboardReadModelLoad: func() (dashboardReadModel, error) { calls++; return model, nil }}
+	cs := &CloudStore{dashboardReadModelLoad: func(context.Context) (dashboardReadModel, error) { calls++; return model, nil }}
 	rows, err := cs.ListProjects("")
 	characterizationEqual(t, rows, model.projects, err)
 	contributors, err := cs.ListContributors("alice")
@@ -74,7 +75,7 @@ func TestDashboardCacheCharacterizationConcurrentColdCallers(t *testing.T) {
 	release := make(chan struct{}, 2)
 	defer close(release)
 	var calls atomic.Int32
-	cs := &CloudStore{dashboardReadModelLoad: func() (dashboardReadModel, error) {
+	cs := &CloudStore{dashboardReadModelLoad: func(context.Context) (dashboardReadModel, error) {
 		calls.Add(1)
 		entered <- struct{}{}
 		select {
@@ -115,7 +116,7 @@ func TestDashboardCacheCharacterizationInvalidationDuringLoad(t *testing.T) {
 	release := make(chan struct{}, 1)
 	defer close(release)
 	var calls atomic.Int32
-	cs := &CloudStore{dashboardReadModelLoad: func() (dashboardReadModel, error) {
+	cs := &CloudStore{dashboardReadModelLoad: func(context.Context) (dashboardReadModel, error) {
 		if calls.Add(1) == 1 {
 			entered <- struct{}{}
 			select {
@@ -155,7 +156,7 @@ func TestDashboardCacheCharacterizationBuilderErrorNotCached(t *testing.T) {
 	model := dashboardPrincipalReadModel()
 	failure := errors.New("controlled build failure")
 	calls := 0
-	cs := &CloudStore{dashboardReadModelLoad: func() (dashboardReadModel, error) {
+	cs := &CloudStore{dashboardReadModelLoad: func(context.Context) (dashboardReadModel, error) {
 		calls++
 		if calls == 1 {
 			return dashboardReadModel{}, failure
@@ -176,35 +177,63 @@ func TestDashboardCacheCharacterizationBuilderErrorNotCached(t *testing.T) {
 }
 
 func TestDashboardCacheCharacterizationLegacyManagedNeutralReuse(t *testing.T) {
-	model := dashboardPrincipalReadModel()
-	calls := 0
-	cs := &CloudStore{dashboardReadModelLoad: func() (dashboardReadModel, error) { calls++; return model, nil }}
-	cs.SetDashboardAllowedProjects([]string{"project-a"})
-	managed, err := cs.DashboardStoreForProjects([]string{"project-b"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyRows, err := cs.ListProjects("")
-	characterizationEqual(t, legacyRows, []DashboardProjectRow{model.projects[0]}, err)
-	managedRows, err := managed.ListProjects("")
-	characterizationEqual(t, managedRows, []DashboardProjectRow{model.projects[1]}, err)
-	if _, err := cs.ProjectDetail("project-b"); !errors.Is(err, ErrDashboardProjectForbidden) {
-		t.Fatalf("legacy exclusion: %v", err)
-	}
-	if _, err := managed.ProjectDetail("project-a"); !errors.Is(err, ErrDashboardProjectForbidden) {
-		t.Fatalf("managed exclusion: %v", err)
-	}
-	second, err := cs.DashboardStoreForProjects([]string{"project-a"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	detail, err := second.ProjectDetail("project-a")
-	characterizationEqual(t, detail, model.projectDetails["project-a"], err)
-	managedRows, err = managed.ListProjects("")
-	characterizationEqual(t, managedRows, []DashboardProjectRow{model.projects[1]}, err)
-	legacyRows, err = cs.ListProjects("")
-	characterizationEqual(t, legacyRows, []DashboardProjectRow{model.projects[0]}, err)
-	if calls != 1 {
-		t.Fatalf("credential views should reuse neutral cache, loads=%d", calls)
+	for _, tc := range []struct {
+		name     string
+		allow    []string
+		legacy   int
+		includeC bool
+	}{
+		{"restricted", []string{"project-a", "project-b"}, 2, false},
+		{"unset", nil, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := dashboardPrincipalReadModel()
+			projectC := DashboardProjectRow{Project: "project-c", Chunks: 1}
+			model.projects = append(model.projects, projectC)
+			model.projectDetails[projectC.Project] = DashboardProjectDetail{Project: projectC.Project, Stats: projectC}
+			calls := 0
+			cs := &CloudStore{dashboardReadModelLoad: func(context.Context) (dashboardReadModel, error) { calls++; return model, nil }}
+			cs.SetDashboardAllowedProjects(tc.allow)
+			managedA, err := cs.DashboardStoreForProjects([]string{"project-a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			managedB, err := cs.DashboardStoreForProjects([]string{"project-b", "project-c"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantB := model.projects[1:2]
+			if tc.includeC {
+				wantB = model.projects[1:]
+			}
+			legacyRows, err := cs.ListProjects("")
+			characterizationEqual(t, legacyRows, model.projects[:tc.legacy], err)
+			managedARows, err := managedA.ListProjects("")
+			characterizationEqual(t, managedARows, model.projects[:1], err)
+			managedBRows, err := managedB.ListProjects("")
+			characterizationEqual(t, managedBRows, wantB, err)
+			if _, err := managedA.ProjectDetail("project-b"); !errors.Is(err, ErrDashboardProjectForbidden) {
+				t.Fatalf("managed A exclusion: %v", err)
+			}
+			if _, err := managedB.ProjectDetail("project-a"); !errors.Is(err, ErrDashboardProjectForbidden) {
+				t.Fatalf("managed B exclusion: %v", err)
+			}
+			if tc.includeC {
+				detail, err := managedB.ProjectDetail("project-c")
+				characterizationEqual(t, detail, model.projectDetails["project-c"], err)
+			} else {
+				if _, err := cs.ProjectDetail("project-c"); !errors.Is(err, ErrDashboardProjectForbidden) {
+					t.Fatalf("legacy deployment exclusion: %v", err)
+				}
+				if _, err := managedB.ProjectDetail("project-c"); !errors.Is(err, ErrDashboardProjectForbidden) {
+					t.Fatalf("managed deployment exclusion: %v", err)
+				}
+			}
+			legacyRows, err = cs.ListProjects("")
+			characterizationEqual(t, legacyRows, model.projects[:tc.legacy], err)
+			if calls != 1 {
+				t.Fatalf("credential views should reuse neutral cache, loads=%d", calls)
+			}
+		})
 	}
 }

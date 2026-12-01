@@ -1,11 +1,42 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestCheckReadinessConnectionIsReadOnlyAndCancellable(t *testing.T) {
+	s, err := New(Config{DataDir: filepath.Join(t.TempDir(), "store # path")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err = s.CheckReadiness(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	db := s.readinessDB
+	if _, err = db.ExecContext(t.Context(), "CREATE TABLE invalid_readiness_write (id INTEGER)"); err == nil {
+		t.Fatal("readiness connection accepted a write")
+	}
+	held, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	before := db.Stats().WaitCount
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	if err = s.CheckReadiness(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("readiness waiting on its own pool: %v", err)
+	}
+	if db.Stats().WaitCount <= before {
+		t.Fatal("readiness did not enter its own pool wait")
+	}
+}
 
 func TestCheckReadinessCoreSchema(t *testing.T) {
 	for _, broken := range []string{"", "sessions", "observations", "user_prompts", "project", "created_at", "deleted_at"} {
@@ -30,7 +61,7 @@ func TestCheckReadinessCoreSchema(t *testing.T) {
 				}
 			}
 			_, statsErr := s.Stats()
-			err := s.CheckReadiness()
+			err := s.CheckReadiness(context.Background())
 			if (err != nil) != (statsErr != nil) || (err != nil) != (broken != "") {
 				t.Fatalf("schema%q readiness=%v stats=%v", broken, err, statsErr)
 			}
@@ -44,19 +75,19 @@ func TestCheckReadinessPopulatedAndTombstoned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CheckReadiness(); err != nil {
+	if err := s.CheckReadiness(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec(`UPDATE observations SET deleted_at='2026-01-01'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CheckReadiness(); err != nil {
+	if err := s.CheckReadiness(context.Background()); err != nil {
 		t.Fatal("all tombstones remain a readable store", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CheckReadiness(); err == nil {
+	if err := s.CheckReadiness(context.Background()); err == nil {
 		t.Fatal("closed store accepted")
 	}
 }
@@ -70,7 +101,7 @@ func TestCheckReadinessGenerationFence(t *testing.T) {
 			if err := s.CreateSession("health", "alpha", ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.CheckReadiness(); err != nil {
+			if err := s.CheckReadiness(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			original := statFile
@@ -104,7 +135,7 @@ func TestCheckReadinessGenerationFence(t *testing.T) {
 				}
 				return original(name)
 			}
-			err = s.CheckReadiness()
+			err = s.CheckReadiness(context.Background())
 			if kind == "transient" {
 				if !errors.Is(err, transient) {
 					t.Fatalf("transient error=%v", err)
@@ -117,7 +148,7 @@ func TestCheckReadinessGenerationFence(t *testing.T) {
 				assertGenerationChanged(t, s.GenerationError())
 			}
 			statFile = original
-			err = s.CheckReadiness()
+			err = s.CheckReadiness(context.Background())
 			if kind == "transient" {
 				if err != nil {
 					t.Fatal("transient failure did not recover", err)

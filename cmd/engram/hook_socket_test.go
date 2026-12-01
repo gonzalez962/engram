@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,7 +56,7 @@ func TestNativeHooksSocket(t *testing.T) {
 	t.Setenv("ENGRAM_PORT", "invalid")
 	input := []byte(`{"session_id":"host","cwd":"/work","prompt":"remember","tool_name":"mcp__engram__mem_save","tool_input":{}}`)
 	t.Run("lifecycle", func(t *testing.T) {
-		if got := runCodexLifecycle("codex-register", input, codexHookURL()); got != "host" {
+		if got := runCodexLifecycle("codex-register", input, codexHookURL(), false).SessionID; got != "host" {
 			t.Fatalf("registration = %q", got)
 		}
 	})
@@ -72,7 +73,7 @@ func TestNativeHooksSocket(t *testing.T) {
 		}
 	})
 	t.Run("claude", func(t *testing.T) {
-		if _, err := confirmHookSession("host", "/work", true); err != nil {
+		if _, err := confirmHookSessionWithin("host", "/work", true, runtime.GOOS, hookSessionConfirmationBudget()); err != nil {
 			t.Fatal(err)
 		}
 	})

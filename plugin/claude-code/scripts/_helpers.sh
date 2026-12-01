@@ -117,18 +117,18 @@ engram_curl() {
 }
 
 # Lifecycle hooks register through the server; it owns continuation allocation.
-# Return the authoritative project for the hook's subsequent context request.
+# Keep the project for the hook's subsequent history request.
 engram_register_claude_session() {
-  local id="$1" project="$2" dir="$3"
+  local id="$1" project="$2" dir="$3" source="${4:-}"
   local mode="project_owned" encoded_id session="" persisted_project=""
-  local response code lookup_status attempt
+  local response code lookup_status attempt registration context
+  CLAUDE_LIFECYCLE_PROJECT="$project"
+  CLAUDE_LIFECYCLE_CONTEXT_HANDLED=0
   if [ -z "$id" ]; then
-    printf '%s\n' "$project"
     return 0
   fi
   if [ -z "$project" ]; then
     printf '%s\n' "warning: Engram session registration failed: project could not be resolved; memory writes may be denied." >&2
-    printf '\n'
     return 0
   fi
   encoded_id=$(printf '%s' "$id" | jq -sRr @uri 2>/dev/null)
@@ -153,13 +153,13 @@ engram_register_claude_session() {
         [ "$lookup_status" -eq 0 ] || continue
       fi
       printf '%s\n' "warning: Engram session registration failed: session lookup failed; no registration was attempted. Check the Engram server and retry SessionStart." >&2
-      printf '%s\n' "$project"
       return 0
     done
   fi
   # Project resolution may change while Claude keeps the same host ID. Use
   # only an exact root response; never move its owner to match today's cwd.
   if [ -n "$session" ]; then
+    source=""
     persisted_project=$(printf '%s' "$session" | jq -ej --arg id "$id" '
       select(.id == $id) | .project |
       select(type == "string" and (gsub("^[[:space:]]+|[[:space:]]+$"; "") | length) > 0)
@@ -169,14 +169,33 @@ engram_register_claude_session() {
       mode="shared"
     fi
   fi
-  if ! engram_curl -sf "${ENGRAM_URL}/sessions" \
-    -X POST -H "Content-Type: application/json" \
-    -d "$(jq -n --arg id "$id" --arg project "$project" --arg dir "$dir" --arg mode "$mode" \
-      '{id: $id, project: $project, directory: $dir, ownership_mode: $mode, resume: true}')" >/dev/null 2>/dev/null; then
-    # Never log the response body, session ID, project, cwd or credentials.
-    printf '%s\n' "warning: Engram session registration failed: server rejected the request or could not be reached; memory writes may be denied. Check the Engram server and retry SessionStart." >&2
+  CLAUDE_LIFECYCLE_PROJECT="$project"
+  [ "${ENGRAM_MANAGED_LOCAL:-0}" = 1 ] || source=""
+  registration=$(jq -cn --arg id "$id" --arg project "$project" --arg dir "$dir" --arg mode "$mode" --arg source "$source" \
+    '{id: $id, project: $project, directory: $dir, ownership_mode: $mode, resume: true}
+     + (if $source != "" then {registration_project_source: $source} else {} end)') || return 0
+  if [ "$(engram hook claude-session-context --check 2>/dev/null)" = "claude-register-context-v1" ]; then
+    CLAUDE_LIFECYCLE_CONTEXT_HANDLED=1
+    # Stream curl through the bounded parser and emit only its successful
+    # context. Pipefail also rejects a failed or incomplete curl transfer.
+    if context=$(
+      set -o pipefail
+      {
+        printf '%s\n' "$registration"
+        engram_curl -sf "${ENGRAM_URL}/sessions" -X POST -H "Content-Type: application/json" -d "$registration" -w '\n%{http_code}'
+      } 2>/dev/null | ENGRAM_URL="$ENGRAM_EXTERNAL_URL" ENGRAM_PORT="$ENGRAM_PORT" ENGRAM_SOCKET="$ENGRAM_SOCKET" \
+        engram hook claude-session-context --receipt 2>/dev/null
+    ); then
+      [ -z "$context" ] || printf '%s\n' "$context"
+    else
+      printf '%s\n' "warning: Engram could not confirm session registration or its context binding." >&2
+    fi
+    return 0
+  elif engram_curl -sf "${ENGRAM_URL}/sessions" -X POST -H "Content-Type: application/json" -d "$registration" >/dev/null 2>/dev/null; then
+    return 0
   fi
-  printf '%s\n' "$project"
+  # Never log the response body, session ID, project, cwd or credentials.
+  printf '%s\n' "warning: Engram session registration failed: server rejected the request or could not be reached; memory writes may be denied. Check the Engram server and retry SessionStart." >&2
 }
 
 engram_health_matches_instance() {
@@ -186,10 +205,26 @@ engram_health_matches_instance() {
   printf '%s' "$response" | jq -e --arg expected "$expected" '.instance_id? == $expected' >/dev/null 2>&1
 }
 
+engram_resolve_and_register_claude_session() {
+  local id="$1" dir="$2" selection
+  selection=$(resolve_project "$dir" registration) || selection=""
+  # The unit separator avoids Windows jq newline conversion.
+  engram_register_claude_session "$id" "${selection%$'\037'*}" "$dir" "${selection##*$'\037'}"
+}
+
+engram_claude_lifecycle_context() {
+  local id="$1" dir="$2" input="$3"
+  engram_resolve_and_register_claude_session "$id" "$dir"
+  # Older cores can still run their independent context hook after registration.
+  if [ "$CLAUDE_LIFECYCLE_CONTEXT_HANDLED" = 0 ]; then
+    printf '%s' "$input" | ENGRAM_URL="$ENGRAM_EXTERNAL_URL" ENGRAM_PORT="$ENGRAM_PORT" ENGRAM_SOCKET="$ENGRAM_SOCKET" engram hook claude-session-context 2>/dev/null || true
+  fi
+}
+
 # Resolve the project through the server, which owns project policy.
 # An unavailable, malformed, empty, or ambiguous response is not a project.
 resolve_project() {
-  local dir="$1"
+  local dir="$1" format="${2:-project}"
   [ -n "$dir" ] || return 1
 
   local encoded_cwd response
@@ -200,14 +235,14 @@ resolve_project() {
   }
   [ -n "$response" ] || return 1
   # Let Bash emit the LF: native Windows jq uses CRLF, and jq 1.6 has no -b.
-  printf '%s' "$response" | jq -sej '
+  printf '%s' "$response" | jq -sej --arg format "$format" '
     if length == 1 then .[0] else error("expected one project response") end |
     if (.project | type) == "string"
       and (.project | gsub("^[[:space:]]+|[[:space:]]+$"; "") | length) > 0
       and (.project_source | type) == "string"
       and (.project_source as $source | ["config", "git_remote", "git_root", "git_child", "dir_basename", "process_override"] | index($source) != null)
       and (has("error_hint") | not)
-    then .project
+    then .project, (if $format == "registration" then "\u001f", .project_source else empty end)
     else error("canonical project resolution failed")
     end
   ' 2>/dev/null || {

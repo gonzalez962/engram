@@ -1,14 +1,15 @@
 package cloudstore
 
 import (
+	"context"
 	"sort"
 	"strings"
 
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
 )
 
-// Invalidation retains only an immutable, permission-neutral baseline. Readers
-// still wait for fresh content; no deleted or replaced content is served stale.
+// Invalidation retains only an immutable baseline shared by principals within
+// the deployment. Readers still wait for fresh content.
 func (cs *CloudStore) invalidateDashboardProjects(projects ...string) {
 	if cs == nil {
 		return
@@ -72,43 +73,43 @@ func dashboardChunkIsProjectLocal(chunk dashboardChunkRow) bool {
 	return true
 }
 
-func (cs *CloudStore) refreshDashboardProjects(base dashboardReadModel, projects []string) (dashboardReadModel, error) {
+func (cs *CloudStore) refreshDashboardProjects(ctx context.Context, base dashboardReadModel, projects []string) (dashboardReadModel, error) {
 	if !base.projectPartitionSafe || len(projects) == 0 {
-		return cs.buildDashboardReadModel()
+		return cs.buildDashboardReadModel(ctx)
 	}
 	sort.Strings(projects)
 	replacements := make(map[string]DashboardProjectDetail, len(projects))
-	controls, err := cs.ListProjectSyncControls()
+	registered, err := cs.loadRegisteredDashboardProjects(ctx)
 	if err != nil {
 		return dashboardReadModel{}, err
 	}
+	scope := cs.dashboardScope(registered)
 	for _, project := range projects {
+		if !scope.allows(project) {
+			continue
+		}
 		if project == "" || strings.TrimSpace(project) != project {
-			return cs.buildDashboardReadModel()
+			return cs.buildDashboardReadModel(ctx)
 		}
 		fold := newDashboardReadModelFold()
-		if err := cs.streamDashboardChunkRowsForProject(project, fold.applyChunk); err != nil {
+		if err := cs.streamDashboardChunkRowsForProject(ctx, project, scope, fold.applyChunk); err != nil {
 			return dashboardReadModel{}, err
 		}
-		if err := cs.streamDashboardMutationRowsForProject(project, fold.applyMutation); err != nil {
+		if err := cs.streamDashboardMutationRowsForProject(ctx, project, scope, fold.applyMutation); err != nil {
 			return dashboardReadModel{}, err
 		}
 		// A new mixed-project payload invalidates the partition certificate. Rebuild
 		// globally before returning, since its effects can cross the dirty boundary.
 		if !fold.projectPartitionSafe {
-			return cs.buildDashboardReadModel()
+			return cs.buildDashboardReadModel(ctx)
 		}
 		part := fold.finish()
-		for _, control := range controls {
-			if strings.TrimSpace(control.Project) == project {
-				part = part.withRegisteredProjects([]ProjectSyncControl{control})
-			}
-		}
 		if detail, ok := part.projectDetails[project]; ok {
 			replacements[project] = detail
 		}
 	}
-	return mergeDashboardProjectDetails(base, projects, replacements), nil
+	model := mergeDashboardProjectDetails(base, projects, replacements)
+	return model.withRegisteredProjectNames(registered).scopedTo(scope), nil
 }
 
 func mergeDashboardProjectDetails(base dashboardReadModel, projects []string, replacements map[string]DashboardProjectDetail) dashboardReadModel {
@@ -128,7 +129,6 @@ func mergeDashboardProjectDetails(base dashboardReadModel, projects []string, re
 		projectDetails:       details,
 		projects:             make([]DashboardProjectRow, 0, len(details)),
 		contributors:         make([]DashboardContributorRow, 0),
-		registeredProjects:   base.registeredProjects,
 	}
 	contributors := make(map[string]DashboardContributorRow)
 	for _, detail := range details {

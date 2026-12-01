@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -96,13 +97,18 @@ func TestDashboardRegistryPostgresRegistryFailureRecovery(t *testing.T) {
 func TestDashboardRegistryPostgresManagedContentScope(t *testing.T) {
 	cs := openDashboardRegistryStore(t)
 	cs.SetDashboardAllowedProjects([]string{"legacy"})
+	// Managed is registered as well as synced, legacy is allowlisted only,
+	// and private is data-only, even if the principal has a stale grant.
+	if err := cs.SetProjectSyncEnabled("managed", true, "tester", "registration fixture"); err != nil {
+		t.Fatal(err)
+	}
 	for _, project := range []string{"legacy", "managed", "private"} {
 		payload := []byte(fmt.Sprintf(`{"sessions":[{"id":"session-%[1]s","project":"%[1]s","started_at":"2026-05-04T01:45:00Z"}],"observations":[{"sync_id":"obs-%[1]s","session_id":"session-%[1]s","project":"%[1]s","type":"decision","title":"%[1]s observation","content":"content","created_at":"2026-05-04T01:49:52Z"}],"prompts":[{"sync_id":"prompt-%[1]s","session_id":"session-%[1]s","project":"%[1]s","content":"prompt","created_at":"2026-05-04T01:50:00Z"}]}`, project))
 		if err := cs.WriteChunk(context.Background(), project, chunkIDFromPayload(payload), "author-"+project, "2026-05-04T01:50:00Z", payload); err != nil {
 			t.Fatal(err)
 		}
 	}
-	view, err := cs.DashboardStoreForProjects([]string{"managed"})
+	view, err := cs.DashboardStoreForProjects([]string{"managed", "private"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,23 +138,39 @@ func TestDashboardRegistryPostgresManagedContentScope(t *testing.T) {
 	}
 	for _, denied := range []string{"legacy", "private"} {
 		if _, err := view.ProjectDetail(denied); !errors.Is(err, ErrDashboardProjectForbidden) {
-			t.Fatalf("ungranted project %s: %v", denied, err)
+			t.Fatalf("project %s outside the grant/deployment intersection: %v", denied, err)
 		}
 		if _, _, _, err := view.GetObservationDetail(denied, "session-"+denied, "obs-"+denied); !errors.Is(err, ErrDashboardProjectForbidden) {
-			t.Fatalf("ungranted browser %s: %v", denied, err)
+			t.Fatalf("browser %s outside the grant/deployment intersection: %v", denied, err)
 		}
 	}
-	if rows, err := cs.ListProjects(""); err != nil || len(rows) != 1 || rows[0].Project != "legacy" {
+	wantDeployment := []string{"legacy", "managed"}
+	if rows, err := cs.ListProjects(""); err != nil || !slices.Equal(dashboardProjectNames(rows), wantDeployment) {
 		t.Fatalf("legacy inventory: %+v %v", rows, err)
 	}
-	if _, err := cs.ProjectDetail("managed"); !errors.Is(err, ErrDashboardProjectForbidden) {
-		t.Fatalf("legacy managed exclusion: %v", err)
+	if _, err := cs.ProjectDetail("managed"); err != nil {
+		t.Fatalf("legacy detail for registered project: %v", err)
 	}
-	if rows, err := cs.ListRecentObservations("", "", 10); err != nil || len(rows) != 1 || rows[0].Project != "legacy" {
+	if _, err := cs.ProjectDetail("private"); !errors.Is(err, ErrDashboardProjectForbidden) {
+		t.Fatalf("legacy data-only exclusion: %v", err)
+	}
+	if rows, err := cs.ListRecentObservations("", "", 10); err != nil || len(rows) != 2 || rows[0].Project == rows[1].Project || rows[0].Project == "private" || rows[1].Project == "private" {
 		t.Fatalf("legacy browser: %+v %v", rows, err)
 	}
-	if overview, err := cs.AdminOverview(); err != nil || overview != (DashboardAdminOverview{Projects: 1, Contributors: 1, Chunks: 1}) {
+	if overview, err := cs.AdminOverview(); err != nil || overview != (DashboardAdminOverview{Projects: 2, Contributors: 2, Chunks: 2}) {
 		t.Fatalf("legacy stats: %+v %v", overview, err)
+	}
+	// A dirty data-only project must stay excluded after incremental refresh.
+	writeDashboardScopeChunk(t, cs, "private")
+	wildcard, err := cs.DashboardStoreForProjects([]string{"*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := wildcard.ListProjects(""); err != nil || !slices.Equal(dashboardProjectNames(rows), wantDeployment) {
+		t.Fatalf("wildcard inventory after refreshing private history: %+v %v", rows, err)
+	}
+	if _, err := wildcard.ProjectDetail("private"); !errors.Is(err, ErrDashboardProjectForbidden) {
+		t.Fatalf("wildcard data-only exclusion after refresh: %v", err)
 	}
 	empty, err := cs.DashboardStoreForProjects(nil)
 	if err != nil {

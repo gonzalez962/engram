@@ -2,6 +2,7 @@ package cloudstore
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -31,9 +32,9 @@ func dashboardPrincipalReadModel() dashboardReadModel {
 }
 
 func TestDashboardPrincipalScopeIntersectsAllowlistAndDeniesExplicitReads(t *testing.T) {
-	store := &CloudStore{dashboardReadModel: dashboardPrincipalReadModel(), dashboardReadModelOK: true}
+	store := &CloudStore{dashboardReadModel: dashboardPrincipalReadModel(), dashboardReadModelOK: true, dashboardAllowedScopes: map[string]struct{}{"project-a": {}}}
 
-	view, err := store.DashboardStoreForProjects([]string{"project-a", "outside-deployment"})
+	view, err := store.DashboardStoreForProjects([]string{"project-a", "project-b"})
 	if err != nil {
 		t.Fatalf("DashboardStoreForProjects: %v", err)
 	}
@@ -71,8 +72,7 @@ func TestDashboardPrincipalScopeIntersectsAllowlistAndDeniesExplicitReads(t *tes
 }
 
 func TestDashboardPrincipalScopeHonorsDeploymentWildcardAndZeroGrants(t *testing.T) {
-	deploymentScoped := dashboardPrincipalReadModel().scoped(map[string]struct{}{"project-a": {}})
-	store := &CloudStore{dashboardReadModel: deploymentScoped, dashboardReadModelOK: true}
+	store := &CloudStore{dashboardReadModel: dashboardPrincipalReadModel(), dashboardReadModelOK: true, dashboardAllowedScopes: map[string]struct{}{"project-a": {}}}
 
 	intersection, err := store.DashboardStoreForProjects([]string{"project-a", "project-b"})
 	if err != nil {
@@ -99,7 +99,7 @@ func TestDashboardPrincipalScopeHonorsDeploymentWildcardAndZeroGrants(t *testing
 	}
 }
 
-func TestDashboardPrincipalScopeSyncControlsUseGrantsOnly(t *testing.T) {
+func TestDashboardPrincipalScopeSyncControlsIntersectDeploymentScope(t *testing.T) {
 	store := &CloudStore{
 		dashboardAllowedScopes: map[string]struct{}{"project-a": {}},
 		dashboardReadModel:     dashboardPrincipalReadModel(),
@@ -110,20 +110,20 @@ func TestDashboardPrincipalScopeSyncControlsUseGrantsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DashboardStoreForProjects wildcard: %v", err)
 	}
-	if rows, err := wildcard.ListProjects(""); err != nil || len(rows) != 2 {
-		t.Fatalf("explicit managed wildcard must include both projects: %+v %v", rows, err)
-	}
-	if _, err := wildcard.scopedProject("project-b"); err != nil {
-		t.Fatalf("managed wildcard must allow project-b controls: %v", err)
+	assertDashboardPrincipalProjects(t, wildcard, "project-a")
+	if err := wildcard.SetProjectSyncEnabled("project-b", false, "tester", ""); !errors.Is(err, ErrDashboardProjectForbidden) {
+		t.Fatalf("managed wildcard must not bypass deployment scope for controls: %v", err)
 	}
 
 	stale, err := store.DashboardStoreForProjects([]string{"project-b"})
 	if err != nil {
 		t.Fatalf("DashboardStoreForProjects stale grant: %v", err)
 	}
-	assertDashboardPrincipalProjects(t, stale, "project-b")
-	if _, err := stale.scopedProject("project-b"); err != nil {
-		t.Fatalf("grant outside legacy scope must allow controls: %v", err)
+	if rows, err := stale.ListProjects(""); err != nil || len(rows) != 0 {
+		t.Fatalf("stale grant must not expose an out-of-scope project: %+v %v", rows, err)
+	}
+	if _, err := stale.GetProjectSyncControl("project-b"); !errors.Is(err, ErrDashboardProjectForbidden) {
+		t.Fatalf("grant outside deployment scope must not allow controls: %v", err)
 	}
 }
 
@@ -151,7 +151,7 @@ func TestDashboardPrincipalSyncControlsRejectInvalidRecords(t *testing.T) {
 }
 
 func TestDashboardPrincipalScopeKeepsSharedCacheIsolatedBetweenSequentialPrincipals(t *testing.T) {
-	store := &CloudStore{dashboardReadModel: dashboardPrincipalReadModel(), dashboardReadModelOK: true, dashboardAllowedScopes: map[string]struct{}{"project-a": {}}}
+	store := &CloudStore{dashboardReadModel: dashboardPrincipalReadModel(), dashboardReadModelOK: true}
 
 	alice, err := store.DashboardStoreForProjects([]string{"project-a"})
 	if err != nil {
@@ -166,15 +166,15 @@ func TestDashboardPrincipalScopeKeepsSharedCacheIsolatedBetweenSequentialPrincip
 	assertDashboardPrincipalProjects(t, alice, "project-a")
 }
 
-func TestDashboardPrincipalScopeOutsideLegacyAndEmptyRegistration(t *testing.T) {
-	model := dashboardPrincipalReadModel().withRegisteredProjects([]ProjectSyncControl{{Project: "empty"}})
+func TestDashboardPrincipalScopeIncludesRegisteredContentAndEmptyRegistration(t *testing.T) {
+	model := dashboardPrincipalReadModel().withRegisteredProjectNames([]string{"empty", "project-b"})
 	store := &CloudStore{dashboardReadModel: model, dashboardReadModelOK: true, dashboardAllowedScopes: map[string]struct{}{"project-a": {}}}
 	view, err := store.DashboardStoreForProjects([]string{"project-b", "empty"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rows, err := view.ListProjects("")
-	if err != nil || len(rows) != 2 {
+	if err != nil || !slices.Equal(dashboardProjectNames(rows), []string{"empty", "project-b"}) {
 		t.Fatalf("managed inventory: %+v %v", rows, err)
 	}
 	empty, err := view.ProjectDetail("empty")
@@ -197,11 +197,11 @@ func TestDashboardPrincipalScopeOutsideLegacyAndEmptyRegistration(t *testing.T) 
 		t.Fatalf("managed stats: %+v %v", overview, err)
 	}
 	legacy, err := store.ListProjects("")
-	if err != nil || len(legacy) != 1 || legacy[0].Project != "project-a" {
-		t.Fatalf("legacy inventory: %+v %v", legacy, err)
+	if err != nil || !slices.Equal(dashboardProjectNames(legacy), []string{"empty", "project-a", "project-b"}) {
+		t.Fatalf("legacy inventory must include registrations and allowlisted projects: %+v %v", legacy, err)
 	}
-	if _, err := store.ProjectDetail("project-b"); !errors.Is(err, ErrDashboardProjectForbidden) {
-		t.Fatalf("legacy exclusion: %v", err)
+	if _, err := store.ProjectDetail("project-b"); err != nil {
+		t.Fatalf("legacy detail for registered project: %v", err)
 	}
 	store.dashboardAllowedScopes = map[string]struct{}{"*": {}}
 	store.dashboardAllowedAll = true

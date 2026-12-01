@@ -2,6 +2,7 @@ package cloudstore
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
@@ -75,12 +76,12 @@ func TestDashboardProjectRefreshSkipsUnchangedHistoryPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeProjectRefreshChunk(t, cs, "alpha", "alpha-2", "charlie")
-	expected, err := cs.buildDashboardReadModel()
+	expected, err := cs.buildDashboardReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	reads := countBetaHistoryReads(t, cs)
-	got, err := cs.loadDashboardNeutralReadModel()
+	got, err := cs.loadDashboardNeutralReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +92,36 @@ func TestDashboardProjectRefreshSkipsUnchangedHistoryPostgres(t *testing.T) {
 		if count := reads(counter); count != 0 {
 			t.Errorf("unchanged beta history replayed: %s=%d, want0", counter, count)
 		}
+	}
+}
+
+func TestDashboardProjectRefreshFiltersHistoryOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		allow    []string
+		sessions int
+	}{
+		{"restricted", []string{"visible"}, 0},
+		{"unset", nil, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &oddScopeConnector{}
+			cs := oddScopeStore(t, fixture, tc.allow)
+			oddScopeVisibleProject(t, cs, 0)
+			fixture.queries = nil
+			fixture.chunks = [][]driver.Value{{"fixture", "hidden", "historical", time.Unix(0, 0), []byte(`{"sessions":[{"id":"chunk-session","project":"visible","started_at":"2026-01-01T00:00:00Z"}]}`)}}
+			fixture.mutations = [][]driver.Value{{int64(1), "hidden", "session", "mutation-session", "upsert", []byte(`{"id":"mutation-session","project":"visible","started_at":"2026-01-01T00:00:00Z"}`), time.Unix(0, 0)}}
+			cs.invalidateDashboardProjects("hidden", "visible")
+			oddScopeVisibleProject(t, cs, tc.sessions)
+			want := []string{"project_name:visible", "project:visible"}
+			if tc.allow == nil {
+				// The unrestricted dirty pass discovers mixed owners and falls back.
+				want = []string{"project_name:hidden", "project:hidden", "project_name:all", "project:all"}
+			}
+			if !reflect.DeepEqual(fixture.queries, want) {
+				t.Fatalf("refresh history queries = %v, want %v", fixture.queries, want)
+			}
+		})
 	}
 }
 
@@ -162,12 +193,12 @@ func TestDashboardProjectRefreshMixedHistoryFallsBackPostgres(t *testing.T) {
 			} else {
 				writeProjectRefreshChunk(t, cs, "alpha", "alpha-2", "alice")
 			}
-			expected, err := cs.buildDashboardReadModel()
+			expected, err := cs.buildDashboardReadModel(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
 			reads := countBetaHistoryReads(t, cs)
-			got, err := cs.loadDashboardNeutralReadModel()
+			got, err := cs.loadDashboardNeutralReadModel(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -188,7 +219,7 @@ func TestDashboardProjectRefreshDeletesAndReplacementPostgres(t *testing.T) {
 	cs := openIsolatedCloudStore(t)
 	writeProjectRefreshChunk(t, cs, "alpha", "alpha-1", "alice")
 	writeProjectRefreshChunk(t, cs, "beta", "beta-1", "bob")
-	before, err := cs.loadDashboardNeutralReadModel()
+	before, err := cs.loadDashboardNeutralReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,11 +231,11 @@ func TestDashboardProjectRefreshDeletesAndReplacementPostgres(t *testing.T) {
 	if _, err := cs.InsertMutationBatch(context.Background(), batch); err != nil {
 		t.Fatal(err)
 	}
-	expected, err := cs.buildDashboardReadModel()
+	expected, err := cs.buildDashboardReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := cs.loadDashboardNeutralReadModel()
+	got, err := cs.loadDashboardNeutralReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +269,14 @@ func TestDashboardProjectInvalidationFencesDirtyUnion(t *testing.T) {
 	if cs.dashboardReadModel.projectPartitionSafe || cs.dashboardReadModelDirty != nil {
 		t.Fatal("hard invalidation retained partition baseline")
 	}
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	expired := &dashboardReadModelBuild{ctx: expiredCtx, gen: cs.dashboardReadModelGen, done: make(chan struct{}), model: base}
+	cs.dashboardReadModelBuild = expired
+	cs.finishDashboardReadModelBuild(expired)
+	if cs.dashboardReadModelOK || expired.err != context.DeadlineExceeded || expired.model.projects != nil {
+		t.Fatal("expired build was accepted at publication")
+	}
 	fresh := &dashboardReadModelBuild{gen: cs.dashboardReadModelGen, done: make(chan struct{}), model: base}
 	cs.finishDashboardReadModelBuild(fresh)
 	if !cs.dashboardReadModelOK || cs.dashboardReadModelDirty != nil {
@@ -248,7 +287,7 @@ func TestDashboardProjectInvalidationFencesDirtyUnion(t *testing.T) {
 func TestDashboardProjectRefreshFailureDoesNotCachePostgres(t *testing.T) {
 	cs := openIsolatedCloudStore(t)
 	writeProjectRefreshChunk(t, cs, "alpha", "alpha-1", "alice")
-	before, err := cs.loadDashboardNeutralReadModel()
+	before, err := cs.loadDashboardNeutralReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +296,7 @@ func TestDashboardProjectRefreshFailureDoesNotCachePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrapDashboardHistoryPayload(t, cs, "cloud_chunks", "refresh_payload(payload)")
-	if _, err := cs.loadDashboardNeutralReadModel(); err == nil {
+	if _, err := cs.loadDashboardNeutralReadModel(context.Background()); err == nil {
 		t.Fatal("failed refresh returned success")
 	}
 	if cs.dashboardReadModelOK || len(cs.dashboardReadModelDirty) != 1 {
@@ -269,11 +308,11 @@ func TestDashboardProjectRefreshFailureDoesNotCachePostgres(t *testing.T) {
 	if _, err := cs.db.Exec(`DROP VIEW cloud_chunks; ALTER TABLE cloud_chunks_history RENAME TO cloud_chunks`); err != nil {
 		t.Fatal(err)
 	}
-	expected, err := cs.buildDashboardReadModel()
+	expected, err := cs.buildDashboardReadModel(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := cs.loadDashboardNeutralReadModel()
+	got, err := cs.loadDashboardNeutralReadModel(context.Background())
 	if err != nil || !reflect.DeepEqual(got, expected) {
 		t.Fatalf("refresh retry got%+v err%v", got, err)
 	}
@@ -353,11 +392,11 @@ func TestDashboardProjectRefreshConcurrentInvalidationPostgres(t *testing.T) {
 					t.Fatalf("dirty union lost:%+v", cs.dashboardReadModelDirty)
 				}
 			}
-			expected, err := cs.buildDashboardReadModel()
+			expected, err := cs.buildDashboardReadModel(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := cs.loadDashboardNeutralReadModel()
+			got, err := cs.loadDashboardNeutralReadModel(context.Background())
 			if err != nil || !reflect.DeepEqual(got, expected) {
 				t.Fatalf("follow-up got%+v err%v", got, err)
 			}

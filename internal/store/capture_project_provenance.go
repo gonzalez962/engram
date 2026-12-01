@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,19 @@ import (
 // ProjectProvenance is local capture evidence, never an ownership or enrollment grant.
 // A nil value means the caller did not provide evidence.
 type ProjectProvenance struct {
-	Source     string `json:"source"`
-	Directory  string `json:"directory,omitempty"`
-	RawProject string `json:"raw_project,omitempty"`
+	Source               string `json:"source"`
+	Directory            string `json:"directory,omitempty"`
+	RawProject           string `json:"raw_project,omitempty"`
+	rootRegistrationOnly bool
+}
+
+// DetectedRootProjectProvenance records a hook's local resolver source only
+// when registration creates the root session.
+func DetectedRootProjectProvenance(source string) *ProjectProvenance {
+	if !projectpkg.IsCanonicalProjectSource(source) {
+		return nil
+	}
+	return &ProjectProvenance{Source: source, rootRegistrationOnly: true}
 }
 
 var ErrInvalidProjectProvenance = errors.New("invalid project_provenance")
@@ -89,8 +100,13 @@ func captureProjectProvenanceTx(tx *sql.Tx, kind, id string, p *ProjectProvenanc
 // CaptureProjectProvenance reads local evidence only. Missing metadata returns nil,
 // including for records imported from Cloud or created before this API existed.
 func (s *Store) CaptureProjectProvenance(kind, id string) (*ProjectProvenance, error) {
+	return s.CaptureProjectProvenanceContext(context.Background(), kind, id)
+}
+
+// CaptureProjectProvenanceContext reads local capture evidence using the caller's context.
+func (s *Store) CaptureProjectProvenanceContext(ctx context.Context, kind, id string) (*ProjectProvenance, error) {
 	var p ProjectProvenance
-	err := s.db.QueryRow(`SELECT source, directory, raw_project FROM capture_project_provenance
+	err := s.db.QueryRowContext(ctx, `SELECT source, directory, raw_project FROM capture_project_provenance
 		WHERE entity_kind = ? AND entity_id = ?`, kind, id).Scan(&p.Source, &p.Directory, &p.RawProject)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -112,6 +128,6 @@ func (s *Store) RegisterSessionWithProjectProvenance(id, project, directory, mod
 		mode = SessionOwnershipProjectOwned
 	}
 	effective := id
-	err := s.startSessionRegistration(id, project, directory, mode, resume, &effective, isolated, timings, p)
+	err := s.startSessionRegistration(id, project, directory, mode, resume, &effective, isolated, timings, p, nil)
 	return effective, err
 }

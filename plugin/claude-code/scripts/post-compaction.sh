@@ -12,18 +12,14 @@ source "${SCRIPT_DIR}/_helpers.sh"
 INPUT=$(cat)
 SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty')
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
-PROJECT=$(resolve_project "$CWD") || PROJECT=""
 
 # Ensure session exists. Claude keeps the session ID across compaction as it
 # does on --resume, so the root may already be ended; resume=true lets the
 # server register a live continuation instead of refusing with
 # session_already_ended, which would leave every later write denied by the
 # PreToolUse gate. Registers exactly like session-start.sh.
-PROJECT=$(engram_register_claude_session "$SESSION_ID" "$PROJECT" "$CWD")
-
-# Refresh the effective binding after registration, including resumed roots.
-# This context is independent of slim/full protocol verbosity and history.
-printf '%s' "$INPUT" | ENGRAM_URL="$ENGRAM_EXTERNAL_URL" ENGRAM_PORT="$ENGRAM_PORT" ENGRAM_SOCKET="$ENGRAM_SOCKET" engram hook claude-session-context 2>/dev/null || true
+engram_claude_lifecycle_context "$SESSION_ID" "$CWD" "$INPUT"
+PROJECT="$CLAUDE_LIFECYCLE_PROJECT"
 
 # Fetch context from previous sessions
 CONTEXT=""

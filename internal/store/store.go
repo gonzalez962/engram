@@ -326,7 +326,8 @@ type AddObservationParams struct {
 	OperationID       string             `json:"operation_id,omitempty"`
 	Timings           *WriteTimings      `json:"-"`
 	// Org is a free-text grouping axis orthogonal to Scope (#776). Empty means unset.
-	Org string `json:"org,omitempty"`
+	Org            string `json:"org,omitempty"`
+	managedRuntime *managedRuntimeWrite
 }
 
 // WriteTimings collects one write operation's local database stages. It holds
@@ -950,6 +951,7 @@ type Store struct {
 	instanceID              string
 	generation              *databaseGeneration
 	hooks                   storeHooks
+	readinessDB             *sql.DB
 
 	repairMu        sync.Mutex
 	repairDone      bool
@@ -1114,6 +1116,12 @@ func NewWithContext(ctx context.Context, cfg Config) (*Store, error) {
 	return newStoreWithStartupContext(ctx, cfg, true)
 }
 
+// NewWithStartupContext allows cancellation of startup waits while preserving
+// the shared store's lock order. Migrations already in progress finish synchronously.
+func NewWithStartupContext(ctx context.Context, cfg Config) (*Store, error) {
+	return newStoreWithStartupContext(ctx, cfg, false)
+}
+
 // newWithoutRepair is retained as a test helper alias for New.
 func newWithoutRepair(cfg Config) (*Store, error) {
 	return newStore(cfg)
@@ -1127,6 +1135,8 @@ func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	trace := startupTraceFrom(ctx)
+	trace.Mark("data-directory")
 	if err := ValidateDataDirectory(cfg.DataDir); err != nil {
 		return nil, err
 	}
@@ -1135,6 +1145,7 @@ func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bo
 	}
 	var instanceID string
 	var err error
+	trace.Mark("identity")
 	if ownedStartup {
 		unlockInstance, lockErr := acquireMigrationLockContext(ctx, filepath.Join(cfg.DataDir, ".instance-id.lock"))
 		if lockErr != nil {
@@ -1148,7 +1159,7 @@ func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bo
 		defer unlockMigration()
 		instanceID, err = ensureInstanceIDLocked(ctx, cfg.DataDir)
 	} else {
-		instanceID, err = EnsureInstanceID(cfg.DataDir)
+		instanceID, err = EnsureInstanceIDContext(ctx, cfg.DataDir)
 	}
 	if err != nil {
 		return nil, err
@@ -1157,14 +1168,17 @@ func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bo
 		return nil, err
 	}
 
+	trace.Mark("database-file")
 	dbPath := filepath.Join(cfg.DataDir, "engram.db")
 	if err := ensureDatabaseFile(dbPath); err != nil {
 		return nil, fmt.Errorf("engram: create database file: %w", err)
 	}
+	trace.Mark("database-generation")
 	generation, err := newDatabaseGeneration(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("engram: capture database generation: %w", err)
 	}
+	trace.Mark("sqlite-open")
 	db, err := openDB(dbPath, generation)
 	if err != nil {
 		return nil, fmt.Errorf("engram: open database: %w", err)
@@ -1180,19 +1194,27 @@ func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := primeConnection(db); err != nil {
+	trace.Mark("sqlite-prime")
+	if err := primeConnection(ctx, db); err != nil {
 		return nil, err
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, cfg: cfg, instanceID: instanceID, generation: generation, hooks: defaultStoreHooks()}
-	if ownedStartup {
-		err = s.runStartupMigrationsWithLock(true)
-	} else {
-		err = s.runStartupMigrations()
+	readinessDB, err := openGenerationDB(readinessDSN(dbPath), generation, true)
+	if err != nil {
+		return nil, fmt.Errorf("engram: create readiness pool: %w", err)
 	}
+	readinessDB.SetMaxOpenConns(1)
+	defer func() {
+		if !succeeded {
+			_ = readinessDB.Close()
+		}
+	}()
+	s := &Store{db: db, cfg: cfg, instanceID: instanceID, generation: generation, readinessDB: readinessDB, hooks: defaultStoreHooks()}
+	trace.Mark("startup-migrations")
+	err = s.runStartupMigrations(ctx, ownedStartup)
 	if err != nil {
 		return nil, err
 	}
@@ -1208,15 +1230,21 @@ func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bo
 		return nil, err
 	}
 	succeeded = true
+	trace.Mark("store-ready")
 	return s, nil
 }
 
 func (s *Store) Close() error {
 	s.compatibilityClosed.Store(true)
+	if s.readinessDB != nil {
+		return errors.Join(s.readinessDB.Close(), s.db.Close())
+	}
 	return s.db.Close()
 }
 
 // ─── Migrations ──────────────────────────────────────────────────────────────
+
+const sqliteBusyTimeout = "busy_timeout(5000)"
 
 // storeDSN builds the modernc.org/sqlite DSN for dbPath with the session
 // pragmas encoded as _pragma query parameters. The driver applies these to
@@ -1232,8 +1260,12 @@ func storeDSN(dbPath string) string {
 	q := url.Values{}
 	q.Set("_txlock", "immediate")
 	for _, p := range []string{
-		"busy_timeout(5000)",
+		sqliteBusyTimeout,
 		"journal_mode(WAL)",
+		// Leave room for SQLite's default 1,000-frame checkpoint interval
+		// at the largest page size. SQLite applies the limit on safe reuse
+		// or final close, so active readers can still retain pending frames.
+		"journal_size_limit(67108864)",
 		"synchronous(NORMAL)",
 		"foreign_keys(1)",
 	} {
@@ -1255,19 +1287,26 @@ var walSwitchRetryBackoffs = []time.Duration{
 
 // primeConnection opens the first physical connection with a bounded retry
 // while concurrent cold starts race the rollback-journal-to-WAL conversion.
-func primeConnection(db *sql.DB) error {
-	ctx := context.Background()
+func primeConnection(ctx context.Context, db *sql.DB) error {
 	var conn *sql.Conn
 	var lastErr error
+	trace := startupTraceFrom(ctx)
 	for attempt := 0; attempt <= len(walSwitchRetryBackoffs); attempt++ {
 		conn, lastErr = db.Conn(ctx)
 		if lastErr == nil {
 			break
 		}
+		trace.markSQLiteLock("sqlite-prime-lock-result", lastErr)
 		if !isRetryableSQLiteLockError(lastErr) || attempt == len(walSwitchRetryBackoffs) {
 			return fmt.Errorf("engram: open initial connection: %w", lastErr)
 		}
-		time.Sleep(walSwitchRetryBackoffs[attempt])
+		timer := time.NewTimer(walSwitchRetryBackoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	defer conn.Close()
 
@@ -1290,15 +1329,11 @@ func primeConnection(db *sql.DB) error {
 const schemaVersion = 1
 
 var migrateRunCount atomic.Int64
-var acquireStartupMigrationLock = acquireMigrationLock
+var acquireStartupMigrationLock = acquireMigrationLockOnContention
 
 // runStartupMigrations serializes migrations and the every-open repair. It
 // never writes a database with a schema version newer than this binary.
-func (s *Store) runStartupMigrations() error {
-	return s.runStartupMigrationsWithLock(false)
-}
-
-func (s *Store) runStartupMigrationsWithLock(startupLockHeld bool) error {
+func (s *Store) runStartupMigrations(ctx context.Context, startupLockHeld bool) error {
 	return s.generation.withStartupChecks(func() error {
 		current, err := s.readUserVersion()
 		if err != nil {
@@ -1307,8 +1342,21 @@ func (s *Store) runStartupMigrationsWithLock(startupLockHeld bool) error {
 		if isFutureSchemaVersion(current) {
 			return nil
 		}
+		var checked *observationNormalizationCheck
 		if !startupLockHeld {
-			unlock, err := acquireStartupMigrationLock(filepath.Join(s.cfg.DataDir, ".migrate.lock"))
+			var onContention func()
+			if current == schemaVersion {
+				onContention = func() {
+					checked = s.checkObservationNormalization(ctx)
+					if checked != nil {
+						startupTraceFrom(ctx).Mark("observation-normalization-checked")
+					}
+				}
+			}
+			unlock, err := acquireStartupMigrationLock(ctx, filepath.Join(s.cfg.DataDir, ".migrate.lock"), onContention)
+			if checked != nil {
+				defer func(conn *sql.Conn) { _ = conn.Close() }(checked.conn)
+			}
 			if err != nil {
 				return fmt.Errorf("engram: acquire migration lock: %w", err)
 			}
@@ -1328,14 +1376,22 @@ func (s *Store) runStartupMigrationsWithLock(startupLockHeld bool) error {
 		if isFutureSchemaVersion(current) {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
 		needsVersionStamp := current < schemaVersion
 		if needsVersionStamp {
 			migrateRunCount.Add(1)
+			checked = nil
 		}
-		if err := s.migrate(); err != nil {
+		trace := startupTraceFrom(ctx)
+		trace.Mark("migration-work")
+		if err := s.migrateWithObservationCheck(ctx, checked); err != nil {
+			trace.markSQLiteLock("sqlite-migration-lock-result", err)
 			return fmt.Errorf("engram: migration: %w", err)
 		}
+		trace.Mark("migration-work-complete")
 		if needsVersionStamp {
 			if err := s.setUserVersion(schemaVersion); err != nil {
 				return fmt.Errorf("engram: set user_version: %w", err)
@@ -1478,6 +1534,10 @@ func (s *Store) backfillLegacySyncMutationProjects() error {
 }
 
 func (s *Store) migrate() error {
+	return s.migrateWithObservationCheck(context.Background(), nil)
+}
+
+func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observationNormalizationCheck) error {
 	// Existing and partially migrated schemas can have triggers that need FTS
 	// before the legacy data migrations run. Only an empty schema can defer
 	// creation to migrateFTS, which installs tables and triggers together.
@@ -1830,7 +1890,12 @@ func (s *Store) migrate() error {
 	}...); err != nil {
 		return err
 	}
-	if _, err := s.execHook(s.db, `UPDATE sync_mutations SET disposition = 'pending' WHERE disposition IS NULL OR disposition = ''`); err != nil {
+	// Selecting keys inside the UPDATE lets SQLite scan the covering transport
+	// index, when present, and visit journal table rows only when repair is needed.
+	if _, err := s.execHook(s.db, `
+		UPDATE sync_mutations SET disposition = 'pending'
+		WHERE seq IN (SELECT seq FROM sync_mutations WHERE disposition IS NULL OR disposition = '')
+	`); err != nil {
 		return err
 	}
 	if err := s.addColumnsIfNotExists("sync_state",
@@ -1921,7 +1986,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 
-	if err := s.normalizeLegacyObservations(); err != nil {
+	if checked.unchanged(ctx, s.generation) {
+		startupTraceFrom(ctx).Mark("observation-normalization-reused")
+	} else if err := s.normalizeLegacyObservations(); err != nil {
 		return err
 	}
 
@@ -1963,7 +2030,12 @@ func (s *Store) migrate() error {
 	}
 
 	if err := s.withTx(func(tx *sql.Tx) error {
-		_, err := s.execHook(tx, `UPDATE observations SET project = CAST(project AS TEXT) WHERE typeof(project) = 'blob'`)
+		// X'' is the smallest BLOB, and SQLite sorts BLOBs after other
+		// storage classes. This bound lets the existing project index seek.
+		_, err := s.execHook(tx, `
+			UPDATE observations SET project = CAST(project AS TEXT)
+			WHERE typeof(project) = 'blob' AND project >= X''
+		`)
 		return err
 	}); err != nil {
 		return err
@@ -2099,15 +2171,7 @@ func (s *Store) migrate() error {
 // to the repairs below; do not cache the result between migration runs.
 func (s *Store) normalizeLegacyObservations() error {
 	var needsNormalization bool
-	if err := s.db.QueryRow(`SELECT EXISTS (
-		SELECT 1 FROM observations
-		WHERE scope IS NULL OR scope = ''
-			OR topic_key = ''
-			OR revision_count IS NULL OR revision_count < 1
-			OR duplicate_count IS NULL OR duplicate_count < 1
-			OR updated_at IS NULL OR updated_at = ''
-			OR sync_id IS NULL OR sync_id = ''
-	)`).Scan(&needsNormalization); err != nil {
+	if err := s.db.QueryRow(observationNormalizationNeeded).Scan(&needsNormalization); err != nil {
 		return fmt.Errorf("inspect legacy observations: %w", err)
 	}
 	if !needsNormalization {
@@ -3602,13 +3666,13 @@ func (s *Store) StartSession(id, project, directory string) error {
 // lease. It preserves the existing session identity and refuses to reopen an
 // ended session; EndSession remains terminal truth.
 func (s *Store) StartSessionWithOwnershipMode(id, project, directory, mode string) error {
-	return s.startSessionRegistration(id, project, directory, mode, false, nil, false, nil)
+	return s.startSessionRegistration(id, project, directory, mode, false, nil, false, nil, nil, nil)
 }
 
 // StartSessionWithOwnershipModeTimed records database-stage timings without
 // changing session-registration behavior.
 func (s *Store) StartSessionWithOwnershipModeTimed(id, project, directory, mode string, timings *WriteTimings) error {
-	return s.startSessionRegistration(id, project, directory, mode, false, nil, false, timings)
+	return s.startSessionRegistration(id, project, directory, mode, false, nil, false, timings, nil, nil)
 }
 
 // ResumeSessionWithOwnershipMode atomically selects and registers a live runtime
@@ -3621,7 +3685,7 @@ func (s *Store) ResumeSessionWithOwnershipMode(id, project, directory, mode stri
 // changing runtime-session continuation selection.
 func (s *Store) ResumeSessionWithOwnershipModeTimed(id, project, directory, mode string, timings *WriteTimings) (string, error) {
 	effective := id
-	err := s.startSessionRegistration(id, project, directory, mode, true, &effective, false, timings)
+	err := s.startSessionRegistration(id, project, directory, mode, true, &effective, false, timings, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -3645,7 +3709,7 @@ func (s *Store) RegisterIsolatedSession(id, project string, resume bool) (string
 // isolated-session validation or persistence.
 func (s *Store) RegisterIsolatedSessionTimed(id, project string, resume bool, timings *WriteTimings) (string, error) {
 	effective := id
-	if err := s.startSessionRegistration(id, project, "", SessionOwnershipProjectOwned, resume, &effective, true, timings); err != nil {
+	if err := s.startSessionRegistration(id, project, "", SessionOwnershipProjectOwned, resume, &effective, true, timings, nil, nil); err != nil {
 		return "", err
 	}
 	return effective, nil
@@ -3653,13 +3717,15 @@ func (s *Store) RegisterIsolatedSessionTimed(id, project string, resume bool, ti
 
 // sessions.id uses SQLite's default BINARY collation: ':' follows ASCII '9'.
 const continuationSessionsQuery = `SELECT id, ended_at FROM sessions WHERE id >= ? AND id < ? ORDER BY id`
+const liveContinuationSessionsQuery = `SELECT id, ended_at FROM sessions WHERE id >= ? AND id < ? AND ended_at IS NULL ORDER BY id`
 
 // continuationSessionTx selects the lowest numeric live continuation, or the
-// next ordinal after all numeric suffixes. Literal prefix comparison avoids SQL
-// wildcard interpretation. Arbitrary precision ordinals impose no restart cap.
-func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
+// next ordinal after all numeric suffixes if the caller can allocate one.
+// Literal prefix comparison avoids SQL wildcard interpretation. Arbitrary
+// precision ordinals impose no restart cap.
+func continuationSessionTx(ctx context.Context, tx *sql.Tx, root string, allocate bool) (string, error) {
 	var endedAt *string
-	err := tx.QueryRow(`SELECT ended_at FROM sessions WHERE id = ?`, root).Scan(&endedAt)
+	err := tx.QueryRowContext(ctx, `SELECT ended_at FROM sessions WHERE id = ?`, root).Scan(&endedAt)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && endedAt == nil) {
 		return root, nil
 	}
@@ -3667,7 +3733,11 @@ func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
 		return "", err
 	}
 	prefix := root + ":resume:"
-	rows, err := tx.Query(continuationSessionsQuery, prefix+"0", prefix+":")
+	query := liveContinuationSessionsQuery
+	if allocate {
+		query = continuationSessionsQuery
+	}
+	rows, err := tx.QueryContext(ctx, query, prefix+"0", prefix+":")
 	if err != nil {
 		return "", err
 	}
@@ -3692,7 +3762,7 @@ func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
 		if !ok {
 			continue
 		}
-		if n.Cmp(max) > 0 {
+		if allocate && n.Cmp(max) > 0 {
 			max.Set(n)
 		}
 		if ended == nil && (liveOrdinal == nil || n.Cmp(liveOrdinal) < 0) {
@@ -3707,14 +3777,55 @@ func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
 		// a conflict must be returned, never skipped by advancing the ordinal.
 		return liveID, nil
 	}
+	if !allocate {
+		return "", sql.ErrNoRows
+	}
 	return prefix + max.Add(max, big.NewInt(1)).String(), nil
 }
 
-func (s *Store) startSessionRegistration(id, project, directory, mode string, resume bool, effective *string, isolated bool, timings *WriteTimings, evidence ...*ProjectProvenance) error {
-	var provenance *ProjectProvenance
-	if len(evidence) != 0 {
-		provenance = evidence[0]
+var errSessionRegistrationNeedsDirectory = errors.New("session registration needs directory resolution")
+
+// TryRefreshProjectOwnedSession renews a complete, live project-owned registration.
+// A false result leaves registration to the caller's normal directory-aware path.
+func (s *Store) TryRefreshProjectOwnedSession(ctx context.Context, id, project string, timings *WriteTimings) (bool, error) {
+	project, _ = NormalizeProject(project)
+	if validateSessionID(id) != nil || project == "" {
+		return false, nil
 	}
+	const eligible = `SELECT directory FROM sessions
+		WHERE id = ? AND project = ? AND ownership_mode = ? AND ended_at IS NULL
+		AND ifnull(trim(directory, ?), '') <> ''`
+	args := []any{id, project, SessionOwnershipProjectOwned, sqlWhitespaceTrimSet}
+	var directory string
+	// This read avoids reserving a writer for requests that need Git. The row
+	// can change before the writer lock is acquired, so check it again there.
+	if err := s.db.QueryRowContext(ctx, eligible, args...).Scan(&directory); err != nil || strings.TrimSpace(directory) == "" {
+		return false, ctx.Err()
+	}
+	err := s.withWriteTimings(timings, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, eligible, args...).Scan(&directory); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return errSessionRegistrationNeedsDirectory
+			}
+			return err
+		}
+		if strings.TrimSpace(directory) == "" {
+			return errSessionRegistrationNeedsDirectory
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The UPSERT preserves the eligible row's nonblank identity, so
+		// there is no caller directory to resolve or identity repair to sync.
+		return s.startSessionTx(tx, id, project, "", SessionOwnershipProjectOwned)
+	})
+	if errors.Is(err, errSessionRegistrationNeedsDirectory) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) startSessionRegistration(id, project, directory, mode string, resume bool, effective *string, isolated bool, timings *WriteTimings, provenance *ProjectProvenance, managed *managedRuntimeAdmission) error {
 	if err := provenance.Validate(); err != nil {
 		return err
 	}
@@ -3796,11 +3907,14 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 					}
 				}
 			}
-			id, err = continuationSessionTx(tx, root)
+			id, err = continuationSessionTx(context.Background(), tx, root, true)
 			if err != nil {
 				return err
 			}
 			*effective = id
+		}
+		if managed != nil && managed.scope.EffectiveID != "" && id != managed.scope.EffectiveID {
+			return ErrRuntimeSessionEffectiveIDMismatch
 		}
 		if id != root {
 			if err := validateIsolation(id); err != nil {
@@ -3818,6 +3932,9 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 				return err
 			}
 			if endedAt != nil {
+				if managed != nil {
+					return ErrSessionAlreadyEnded
+				}
 				// Preserve the same child-ownership invariant as write adoption.
 				_, foreignOwner, err := foreignRecordOwnerTx(tx, id, project)
 				if err != nil {
@@ -3878,7 +3995,15 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 		if err := s.startSessionTx(tx, id, registrationProject, registrationDirectory, registrationMode); err != nil {
 			return err
 		}
-		if !found {
+		if managed != nil {
+			selected := *managed
+			selected.scope.EffectiveID = id
+			if err := s.admitManagedRuntimeTx(tx, &selected); err != nil {
+				return err
+			}
+			managed.generation = selected.generation
+		}
+		if !found && (provenance == nil || !provenance.rootRegistrationOnly || id == root) {
 			if err := captureProjectProvenanceTx(tx, "session", id, provenance); err != nil {
 				return err
 			}
@@ -3917,7 +4042,25 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 // ErrRuntimeSessionScopeConflict refuses runtime-root reuse outside its binding.
 var ErrRuntimeSessionScopeConflict = errors.New("runtime session scope conflict")
 
-func runtimeSessionTx(tx *sql.Tx, root, project, directory, mode string) (string, error) {
+// ErrRuntimeSessionEffectiveIDMismatch means the live session differs from the caller's expectation.
+var ErrRuntimeSessionEffectiveIDMismatch = errors.New("runtime session effective ID mismatch")
+
+var errRuntimeSessionNeedsWorktree = errors.New("runtime session needs worktree verification")
+
+func runtimeSessionTx(ctx context.Context, tx *sql.Tx, root, project, directory, mode string) (string, error) {
+	return runtimeSessionTxWithScopeCheck(ctx, tx, root, project, directory, mode, func(scope string, _ bool) error {
+		matches := projectpkg.RuntimeWorktreeDirectoryContext(ctx, scope) == projectpkg.RuntimeWorktreeDirectoryContext(ctx, directory)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !matches {
+			return ErrRuntimeSessionScopeConflict
+		}
+		return nil
+	})
+}
+
+func runtimeSessionTxWithScopeCheck(ctx context.Context, tx *sql.Tx, root, project, directory, mode string, checkScope func(string, bool) error) (string, error) {
 	if err := validateSessionID(root); err != nil {
 		return "", err
 	}
@@ -3931,13 +4074,16 @@ func runtimeSessionTx(tx *sql.Tx, root, project, directory, mode string) (string
 	validate := func(id string, live bool) error {
 		var owner, ownership, scope string
 		var ended *string
-		if err := tx.QueryRow(`SELECT ifnull(project, ''), ifnull(ownership_mode, ''), ifnull(directory, ''), ended_at FROM sessions WHERE id = ?`, id).Scan(&owner, &ownership, &scope, &ended); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT ifnull(project, ''), ifnull(ownership_mode, ''), ifnull(directory, ''), ended_at FROM sessions WHERE id = ?`, id).Scan(&owner, &ownership, &scope, &ended); err != nil {
 			return err
 		}
 		owner, _ = NormalizeProject(strings.TrimSpace(owner))
 		ownership = strings.TrimSpace(ownership)
-		if sessionRegistrationProjectError(id, owner, ownership, project, mode) != nil || ownership != mode || strings.TrimSpace(directory) == "" || strings.TrimSpace(scope) == "" || projectpkg.RuntimeWorktreeDirectory(scope) != projectpkg.RuntimeWorktreeDirectory(directory) {
+		if sessionRegistrationProjectError(id, owner, ownership, project, mode) != nil || ownership != mode || strings.TrimSpace(directory) == "" || strings.TrimSpace(scope) == "" {
 			return ErrRuntimeSessionScopeConflict
+		}
+		if err := checkScope(scope, live); err != nil {
+			return err
 		}
 		if live && ended != nil {
 			return sql.ErrNoRows
@@ -3947,7 +4093,7 @@ func runtimeSessionTx(tx *sql.Tx, root, project, directory, mode string) (string
 	if err := validate(root, false); err != nil {
 		return "", err
 	}
-	id, err := continuationSessionTx(tx, root)
+	id, err := continuationSessionTx(ctx, tx, root, false)
 	if err != nil {
 		return "", err
 	}
@@ -3963,22 +4109,131 @@ func (s *Store) ResolveRuntimeSessionWithOwnershipMode(root, project, directory,
 	var id string
 	err := s.withTx(func(tx *sql.Tx) error {
 		var err error
-		id, err = runtimeSessionTx(tx, root, project, directory, mode)
+		id, err = runtimeSessionTx(context.Background(), tx, root, project, directory, mode)
 		return err
 	})
+	return id, err
+}
+
+// ResolveRuntimeSessionFromDirectoryContext resolves a caller's directory
+// before checking the stored scope. If Git confirms that the input is already
+// a worktree root, reuse that proof for two identical scopes in one snapshot.
+func (s *Store) ResolveRuntimeSessionFromDirectoryContext(ctx context.Context, root, project, directory, mode string) (string, error) {
+	resolved, found := projectpkg.InspectRuntimeWorktreeDirectory(ctx, directory)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if found && resolved == directory {
+		id, err := s.readRuntimeSessionSnapshot(ctx, root, project, directory, mode, func(scope string, _ bool) error {
+			if scope != directory {
+				return errRuntimeSessionNeedsWorktree
+			}
+			return nil
+		})
+		if err != errRuntimeSessionNeedsWorktree {
+			return id, err
+		}
+	}
+	return s.ResolveRuntimeSessionWithOwnershipModeContext(ctx, root, project, resolved, mode)
+}
+
+// ResolveRuntimeSessionWithOwnershipModeContext verifies filesystem scopes
+// outside SQLite and returns the live binding from the final read snapshot.
+func (s *Store) ResolveRuntimeSessionWithOwnershipModeContext(ctx context.Context, root, project, directory, mode string) (string, error) {
+	type scopeCheck struct {
+		directory string
+		effective bool
+	}
+	worktrees := make(map[string]string, 3)
+	verified := make(map[scopeCheck]bool, 2)
+	resolve := func(path string) (string, bool) {
+		if resolved, ok := worktrees[path]; ok {
+			return resolved, true
+		}
+		resolved, found := projectpkg.InspectRuntimeWorktreeDirectory(ctx, path)
+		// A Git timeout or failure may be transient. Keep the historical
+		// fallback for this comparison without caching it for the next one.
+		if found {
+			worktrees[path] = resolved
+		}
+		return resolved, found
+	}
+	for checks := 0; ; checks++ {
+		var pending scopeCheck
+		id, err := s.readRuntimeSessionSnapshot(ctx, root, project, directory, mode, func(scope string, live bool) error {
+			key := scopeCheck{directory: scope, effective: live}
+			if verified[key] {
+				return nil
+			}
+			pending = key
+			return errRuntimeSessionNeedsWorktree
+		})
+		if err != errRuntimeSessionNeedsWorktree {
+			return id, err
+		}
+		// Root scope comes first, before scanning any continuations. Reopen
+		// the snapshot after checking a scope so concurrent ends or rebinds
+		// cannot pass on an earlier SQLite view. At most two scopes can qualify.
+		if checks == 2 {
+			return "", ErrRuntimeSessionScopeConflict
+		}
+		storedRoot, storedFound := resolve(pending.directory)
+		requestedRoot, requestedFound := resolve(directory)
+		if cancellation := ctx.Err(); cancellation != nil {
+			return "", cancellation
+		}
+		if storedRoot != requestedRoot {
+			return "", ErrRuntimeSessionScopeConflict
+		}
+		verified[pending] = true
+		if storedFound && requestedFound {
+			pending.effective = !pending.effective
+			verified[pending] = true
+		}
+	}
+}
+
+func (s *Store) readRuntimeSessionSnapshot(ctx context.Context, root, project, directory, mode string, checkScope func(string, bool) error) (string, error) {
+	var id string
+	err := s.withReadTxContext(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = runtimeSessionTxWithScopeCheck(ctx, tx, root, project, directory, mode, checkScope)
+		return err
+	})
+	if cancellation := ctx.Err(); cancellation != nil {
+		return "", cancellation
+	}
 	return id, err
 }
 
 // EndRuntimeSession resolves and ends within one writer reservation. Generic
 // EndSession retains its exact-ID behavior for all existing callers.
 func (s *Store) EndRuntimeSession(root, project, directory, mode, summary string) (string, error) {
+	return s.endRuntimeSession(root, project, directory, mode, summary, "")
+}
+
+// EndRuntimeSessionIfCurrent ends the authorized live session only if it matches expectedID.
+func (s *Store) EndRuntimeSessionIfCurrent(root, project, directory, mode, summary, expectedID string) (string, error) {
+	if err := validateSessionID(expectedID); err != nil {
+		return "", err
+	}
+	return s.endRuntimeSession(root, project, directory, mode, summary, expectedID)
+}
+
+func (s *Store) endRuntimeSession(root, project, directory, mode, summary, expectedID string) (string, error) {
 	var id string
 	err := s.withTx(func(tx *sql.Tx) error {
-		var err error
-		id, err = runtimeSessionTx(tx, root, project, directory, mode)
+		currentID, err := runtimeSessionTx(context.Background(), tx, root, project, directory, mode)
 		if err != nil {
 			return err
 		}
+		if expectedID != "" && currentID != expectedID {
+			return ErrRuntimeSessionEffectiveIDMismatch
+		}
+		if err := requireUnmanagedRuntimeCloseTx(tx, currentID); err != nil {
+			return err
+		}
+		id = currentID
 		return s.endSessionOperation(id, summary)(tx)
 	})
 	return id, err
@@ -4040,7 +4295,12 @@ func (s *Store) endSessionSummaryOperation(id string, summary any) func(*sql.Tx)
 }
 
 func (s *Store) GetSession(id string) (*Session, error) {
-	row := s.db.QueryRow(
+	return s.GetSessionContext(context.Background(), id)
+}
+
+// GetSessionContext reads a session using the caller's context.
+func (s *Store) GetSessionContext(ctx context.Context, id string) (*Session, error) {
+	row := s.db.QueryRowContext(ctx,
 		`SELECT id, project, ifnull(ownership_mode, ''), directory, started_at, ended_at, summary, runtime_lease_expires_at FROM sessions WHERE id = ?`, id,
 	)
 	var sess Session
@@ -4170,6 +4430,10 @@ func (s *Store) ActiveRuntimeSessions(project string, directories ...string) ([]
 // carries rows that identify no project, so the column is read through ifnull():
 // an unscoped listing reads every session row and must not die on one of them.
 func (s *Store) RecentSessions(project string, limit int) ([]SessionSummary, error) {
+	return s.recentSessions(context.Background(), project, limit)
+}
+
+func (s *Store) recentSessions(ctx context.Context, project string, limit int) ([]SessionSummary, error) {
 	// Normalize project filter for case-insensitive matching
 	project, _ = NormalizeProject(project)
 
@@ -4194,7 +4458,7 @@ func (s *Store) RecentSessions(project string, limit int) ([]SessionSummary, err
 	query += " GROUP BY s.id ORDER BY MAX(datetime(COALESCE(o.created_at, s.started_at))) DESC, s.id DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.queryItHook(s.db, query, args...)
+	rows, err := s.queryContextSection(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -4318,10 +4582,10 @@ func ValidateObservationTitle(title string) error {
 // effect-bearing inputs for an observation save. It must include every input
 // that would change the persisted state if it differed, and it must be
 // computed from normalized request fields, before resolving session ownership.
-func observationSaveFingerprint(p AddObservationParams, title, content, project, scope, topicKey string) string {
+func observationSaveFingerprint(p AddObservationParams, title, content, project, scope, topicKey string, extra ...string) string {
 	h := sha256.New()
 	var length [8]byte
-	for _, v := range []string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey} {
+	for _, v := range append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...) {
 		binary.BigEndian.PutUint64(length[:], uint64(len(v)))
 		h.Write(length[:])
 		h.Write([]byte(v))
@@ -4405,15 +4669,7 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 	return result.ID, err
 }
 
-// AddObservationWithResult persists an observation or returns an exact replay
-// outcome from the operation ledger in the same transaction.
-func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservationResult, error) {
-	if err := p.ProjectProvenance.Validate(); err != nil {
-		return AddObservationResult{}, err
-	}
-	// Normalize project name (lowercase + trim) before any persistence
-	p.Project, _ = NormalizeProject(p.Project)
-
+func (s *Store) prepareObservationBody(p AddObservationParams) (string, string, error) {
 	// Strip <private>...</private> tags before persisting ANYTHING.
 	title := stripPrivateTags(p.Title)
 	content, _ := s.prepareStoredContent(p.Content)
@@ -4423,12 +4679,29 @@ func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservation
 	// observation also enqueues a cloud upsert that the sync validators reject,
 	// which blocks every later mutation for the project (#459).
 	if err := ValidateObservationTitle(title); err != nil {
-		return AddObservationResult{}, err
+		return "", "", err
 	}
 	if content == "" {
-		return AddObservationResult{}, ErrObservationContentRequired
+		return "", "", ErrObservationContentRequired
 	}
+	return title, content, nil
+}
 
+// AddObservationWithResult persists an observation or returns an exact replay
+// outcome from the operation ledger in the same transaction.
+func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservationResult, error) {
+	if err := p.ProjectProvenance.Validate(); err != nil {
+		return AddObservationResult{}, err
+	}
+	p.Project, _ = NormalizeProject(p.Project)
+	title, content, err := s.prepareObservationBody(p)
+	if err != nil {
+		return AddObservationResult{}, err
+	}
+	return s.addPreparedObservation(p, title, content)
+}
+
+func (s *Store) addPreparedObservation(p AddObservationParams, title, content string) (AddObservationResult, error) {
 	scope := normalizeScope(p.Scope)
 	normHash := hashNormalized(content)
 	topicKey := normalizeTopicKey(p.TopicKey)
@@ -4438,6 +4711,17 @@ func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservation
 	replayed := false
 	err := s.withWriteTimings(p.Timings, func(tx *sql.Tx) error {
 		replayed = false
+		var managedConfirmed bool
+		if p.managedRuntime != nil {
+			if err := s.ensureManagedRuntimeWriteColumns(tx); err != nil {
+				return err
+			}
+			var err error
+			managedConfirmed, err = p.managedRuntime.intentState(tx, p.OperationID, managedObservationFingerprint(p, title, content, scope, topicKey))
+			if err != nil {
+				return err
+			}
+		}
 		// If the caller supplied an operation ID, check for a committed result first
 		// so a replay can return the original outcome without repeating mutations.
 		// The check runs inside the transaction so it races safely with concurrent
@@ -4453,6 +4737,9 @@ func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservation
 				p.OperationID,
 			).Scan(&committedID, &committedFingerprint)
 			if err == nil {
+				if p.managedRuntime != nil && !managedConfirmed {
+					return ErrObservationOperationConflict
+				}
 				if !strings.HasPrefix(committedFingerprint, "v1:") {
 					return ErrObservationOperationExpired
 				}
@@ -4467,6 +4754,16 @@ func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservation
 				return ErrObservationOperationConflict
 			}
 			if err != sql.ErrNoRows {
+				return err
+			}
+			if p.managedRuntime == nil {
+				if err := rejectManagedUpdateOperation(tx, p.OperationID); err != nil {
+					return err
+				}
+			}
+		}
+		if p.managedRuntime != nil {
+			if _, err := s.execHook(tx, "UPDATE managed_runtime_writes SET confirmed=1, observation_payload=NULL WHERE operation_id=?", p.OperationID); err != nil {
 				return err
 			}
 		}
@@ -4637,14 +4934,14 @@ func (s *Store) RecentObservations(project, scope string, limit int) ([]Observat
 // ContextOptions.Pinned) use the unexported pinnedObservationsLimit helper,
 // which this delegates to with limit=0 ("no LIMIT clause", i.e. unbounded).
 func (s *Store) PinnedObservations(project, scope string) ([]Observation, error) {
-	return s.pinnedObservationsLimit(project, scope, 0, false)
+	return s.pinnedObservationsLimit(context.Background(), project, scope, 0, false)
 }
 
 // pinnedObservationsLimit is the shared query behind PinnedObservations. A
 // limit <= 0 means "no LIMIT clause" (every pinned row, matching
 // PinnedObservations' historical unbounded behavior); a positive limit caps
 // the result via SQL LIMIT.
-func (s *Store) pinnedObservationsLimit(project, scope string, limit int, compact bool) ([]Observation, error) {
+func (s *Store) pinnedObservationsLimit(ctx context.Context, project, scope string, limit int, compact bool) ([]Observation, error) {
 	project, _ = NormalizeProject(project)
 
 	query := `
@@ -4668,7 +4965,7 @@ func (s *Store) pinnedObservationsLimit(project, scope string, limit int, compac
 		query += " LIMIT ?"
 		args = append(args, limit)
 	}
-	return s.queryContextObservations(s.db, query, args, compact)
+	return s.queryContextObservations(ctx, s.db, query, args, compact)
 }
 
 func (s *Store) PinObservation(id int64) error {
@@ -4698,7 +4995,7 @@ func (s *Store) setObservationPinned(id int64, pinned bool) error {
 	return nil
 }
 
-func (s *Store) recentUnpinnedObservations(project, scope string, limit int, compact bool) ([]Observation, error) {
+func (s *Store) recentUnpinnedObservations(ctx context.Context, project, scope string, limit int, compact bool) ([]Observation, error) {
 	project, _ = NormalizeProject(project)
 	if limit <= 0 {
 		limit = s.cfg.MaxContextResults
@@ -4720,10 +5017,10 @@ func (s *Store) recentUnpinnedObservations(project, scope string, limit int, com
 	}
 	query += " ORDER BY datetime(o.created_at) DESC, o.id DESC LIMIT ?"
 	args = append(args, limit)
-	return s.queryContextObservations(s.db, query, args, compact)
+	return s.queryContextObservations(ctx, s.db, query, args, compact)
 }
 
-func (s *Store) compactionObservations(sessionID, project string, pinned bool, limit int) ([]Observation, error) {
+func (s *Store) compactionObservations(ctx context.Context, sessionID, project string, pinned bool, limit int) ([]Observation, error) {
 	pinnedValue := 0
 	if pinned {
 		pinnedValue = 1
@@ -4738,7 +5035,7 @@ func (s *Store) compactionObservations(sessionID, project string, pinned bool, l
 		query += " LIMIT ?"
 		args = append(args, limit)
 	}
-	return s.queryObservations(query, args...)
+	return s.queryContextObservations(ctx, s.db, query, args, false)
 }
 
 // ObservationsNeedingReview returns non-deleted observations whose review_after has passed.
@@ -5154,6 +5451,10 @@ func truncateContent(content string, max int) string {
 }
 
 func (s *Store) RecentPrompts(project string, limit int) ([]Prompt, error) {
+	return s.recentPrompts(context.Background(), project, limit)
+}
+
+func (s *Store) recentPrompts(ctx context.Context, project string, limit int) ([]Prompt, error) {
 	// Normalize project filter for case-insensitive matching
 	project, _ = NormalizeProject(project)
 
@@ -5172,7 +5473,7 @@ func (s *Store) RecentPrompts(project string, limit int) ([]Prompt, error) {
 	query += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.queryItHook(s.db, query, args...)
+	rows, err := s.queryContextSection(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -5189,12 +5490,12 @@ func (s *Store) RecentPrompts(project string, limit int) ([]Prompt, error) {
 	return results, rows.Err()
 }
 
-func (s *Store) compactionPrompts(sessionID, project string, limit int) ([]Prompt, error) {
+func (s *Store) compactionPrompts(ctx context.Context, sessionID, project string, limit int) ([]Prompt, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 
-	rows, err := s.queryItHook(s.db, `
+	rows, err := s.queryContextSection(ctx, s.db, `
 		SELECT id, ifnull(sync_id, '') as sync_id, session_id, content, ifnull(project, '') as project, created_at
 		FROM user_prompts
 		WHERE session_id = ? AND LOWER(ifnull(project, '')) = ?
@@ -5501,127 +5802,142 @@ func (s *Store) UpdateObservation(id int64, p UpdateObservationParams) (*Observa
 }
 
 func (s *Store) updateObservation(id int64, p UpdateObservationParams, expected *string) (*Observation, error) {
+	if err := s.validateObservationUpdate(p); err != nil {
+		return nil, err
+	}
+	var updated *Observation
+	err := s.withTx(func(tx *sql.Tx) error {
+		var err error
+		updated, err = s.updateObservationTx(tx, id, p, expected)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (s *Store) validateObservationUpdate(p UpdateObservationParams) error {
 	// Admission runs before the transaction so a rejected update opens no
 	// transaction, touches no row and enqueues no sync mutation. The title is
 	// checked post-strip so redaction cannot smuggle an empty one through.
 	hasFindReplace := p.Find != nil || p.Replace != nil
 	if hasFindReplace && (p.Find == nil || p.Replace == nil) {
-		return nil, ErrObservationFindReplacePairRequired
+		return ErrObservationFindReplacePairRequired
 	}
 	if hasFindReplace && p.Content != nil {
-		return nil, ErrObservationFindReplaceContentConflict
+		return ErrObservationFindReplaceContentConflict
 	}
 	if hasFindReplace && (len(*p.Find) > s.cfg.MaxObservationLength || len(*p.Replace) > s.cfg.MaxObservationLength) {
-		return nil, ErrObservationFindReplaceInputTooLarge
+		return ErrObservationFindReplaceInputTooLarge
 	}
 	if p.Title != nil {
 		if err := ValidateObservationTitle(stripPrivateTags(*p.Title)); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if p.Content != nil && stripPrivateTags(*p.Content) == "" {
-		return nil, ErrObservationContentRequired
+		return ErrObservationContentRequired
 	}
 
+	return nil
+}
+
+func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationParams, expected *string) (*Observation, error) {
 	hasMetadata := p.Type != nil || p.Title != nil || p.Project != nil || p.Scope != nil || p.TopicKey != nil
-	var updated *Observation
-	err := s.withTx(func(tx *sql.Tx) error {
-		obs, err := s.getObservationTx(tx, id)
-		if errors.Is(err, sql.ErrNoRows) && expected != nil {
-			return ErrObservationNotFound
-		}
-		if err != nil {
-			return err
-		}
-
-		if err := checkExpectedObservationProject(obs, expected); err != nil {
-			return err
-		}
-
-		typ := obs.Type
-		title := obs.Title
-		content := obs.Content
-		project := derefString(obs.Project)
-		if strings.TrimSpace(project) == "" {
-			return ErrProjectRequired
-		}
-		scope := obs.Scope
-		topicKey := derefString(obs.TopicKey)
-
-		if p.Type != nil {
-			typ = *p.Type
-		}
-		if p.Title != nil {
-			title = stripPrivateTags(*p.Title)
-		}
-		if p.Content != nil {
-			content, _ = s.prepareStoredContent(*p.Content)
-		}
-		if hasFindReplace {
-			var contentNoop bool
-			content, contentNoop, err = replaceObservationContent(content, *p.Find, *p.Replace, s.cfg.MaxObservationLength)
-			if err != nil {
-				return err
-			}
-			if contentNoop && !hasMetadata {
-				updated = obs
-				return nil
-			}
-		}
-		if p.Project != nil {
-			requestedProject, _ := NormalizeProject(*p.Project)
-			if requestedProject != project {
-				return ErrObservationProjectImmutable
-			}
-		}
-		if p.Scope != nil {
-			scope = normalizeScope(*p.Scope)
-		}
-		if p.TopicKey != nil {
-			topicKey = normalizeTopicKey(*p.TopicKey)
-		}
-
-		// Capture the pre-update state when the user-visible content (title or
-		// body) actually changes (#184). Metadata-only updates (type, scope,
-		// topic_key) do not create a version entry.
-		if title != obs.Title || content != obs.Content {
-			if err := s.captureObservationVersionTx(tx, obs); err != nil {
-				return err
-			}
-		}
-
-		if _, err := s.execHook(tx,
-			`UPDATE observations
-			 SET type = ?,
-			     title = ?,
-			     content = ?,
-			     project = CAST(? AS TEXT),
-			     scope = ?,
-			     topic_key = ?,
-			     normalized_hash = ?,
-			     revision_count = revision_count + 1,
-			     updated_at = ?
-			 WHERE id = ? AND deleted_at IS NULL`,
-			typ,
-			title,
-			content,
-			nullableString(project),
-			scope,
-			nullableString(topicKey),
-			hashNormalized(content),
-			Now(),
-			id,
-		); err != nil {
-			return err
-		}
-
-		updated, err = s.getObservationTx(tx, id)
-		if err != nil {
-			return err
-		}
-		return s.enqueueSyncMutationTx(tx, SyncEntityObservation, updated.SyncID, SyncOpUpsert, observationPayloadFromObservation(updated))
-	})
+	obs, err := s.getObservationTx(tx, id)
+	if errors.Is(err, sql.ErrNoRows) && expected != nil {
+		return nil, ErrObservationNotFound
+	}
 	if err != nil {
+		return nil, err
+	}
+
+	if err := checkExpectedObservationProject(obs, expected); err != nil {
+		return nil, err
+	}
+
+	typ := obs.Type
+	title := obs.Title
+	content := obs.Content
+	project := derefString(obs.Project)
+	if strings.TrimSpace(project) == "" {
+		return nil, ErrProjectRequired
+	}
+	scope := obs.Scope
+	topicKey := derefString(obs.TopicKey)
+
+	if p.Type != nil {
+		typ = *p.Type
+	}
+	if p.Title != nil {
+		title = stripPrivateTags(*p.Title)
+	}
+	if p.Content != nil {
+		content, _ = s.prepareStoredContent(*p.Content)
+	}
+	if p.Find != nil {
+		var contentNoop bool
+		content, contentNoop, err = replaceObservationContent(content, *p.Find, *p.Replace, s.cfg.MaxObservationLength)
+		if err != nil {
+			return nil, err
+		}
+		if contentNoop && !hasMetadata {
+			return obs, nil
+		}
+	}
+	if p.Project != nil {
+		requestedProject, _ := NormalizeProject(*p.Project)
+		if requestedProject != project {
+			return nil, ErrObservationProjectImmutable
+		}
+	}
+	if p.Scope != nil {
+		scope = normalizeScope(*p.Scope)
+	}
+	if p.TopicKey != nil {
+		topicKey = normalizeTopicKey(*p.TopicKey)
+	}
+
+	// Capture the pre-update state when the user-visible content (title or
+	// body) actually changes (#184). Metadata-only updates (type, scope,
+	// topic_key) do not create a version entry.
+	if title != obs.Title || content != obs.Content {
+		if err := s.captureObservationVersionTx(tx, obs); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := s.execHook(tx,
+		`UPDATE observations
+		 SET type = ?,
+		     title = ?,
+		     content = ?,
+		     project = CAST(? AS TEXT),
+		     scope = ?,
+		     topic_key = ?,
+		     normalized_hash = ?,
+		     revision_count = revision_count + 1,
+		     updated_at = ?
+		 WHERE id = ? AND deleted_at IS NULL`,
+		typ,
+		title,
+		content,
+		nullableString(project),
+		scope,
+		nullableString(topicKey),
+		hashNormalized(content),
+		Now(),
+		id,
+	); err != nil {
+		return nil, err
+	}
+
+	updated, err := s.getObservationTx(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.enqueueSyncMutationTx(tx, SyncEntityObservation, updated.SyncID, SyncOpUpsert, observationPayloadFromObservation(updated)); err != nil {
 		return nil, err
 	}
 	return updated, nil
@@ -5954,10 +6270,9 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 
 		tkRows, err := s.db.QueryContext(ctx, tkSQL, tkArgs...)
 		if err == nil {
-			defer tkRows.Close()
 			for tkRows.Next() {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if ctx.Err() != nil {
+					break
 				}
 				var sr SearchResult
 				if err := tkRows.Scan(
@@ -5965,17 +6280,16 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 					&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
 					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
 				); err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, ctxErr
-					}
 					break
 				}
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if ctx.Err() != nil {
+					break
 				}
 				sr.Rank = -1000
 				directResults = append(directResults, sr)
 			}
+			// The full-text query needs the same connection, even if Scan stopped early.
+			_ = tkRows.Close()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -6112,21 +6426,19 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 
 		tkRows, err := s.db.QueryContext(ctx, tkSQL, tkArgs...)
 		if err == nil {
-			defer func() { _ = tkRows.Close() }()
 			for tkRows.Next() {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if ctx.Err() != nil {
+					break
 				}
 				var r SearchPreviewResult
 				if err := scanSearchPreviewRow(tkRows, &r, false); err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, ctxErr
-					}
 					break
 				}
 				r.Rank = -1000
 				directResults = append(directResults, r)
 			}
+			// The full-text query needs the same connection, even if Scan stopped early.
+			_ = tkRows.Close()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -6378,21 +6690,31 @@ func buildPromptLIKEQuery(query, project string, limit int) (string, []any) {
 // ─── Stats ───────────────────────────────────────────────────────────────────
 
 func (s *Store) Stats() (*Stats, error) {
-	return s.statsForProject("")
+	return s.StatsContext(context.Background())
+}
+
+// StatsContext returns aggregate counts and project names with cancellation.
+func (s *Store) StatsContext(ctx context.Context) (*Stats, error) {
+	return s.statsForProject(ctx, "")
 }
 
 // StatsProject returns aggregate counts restricted to one project. Selection
 // policy belongs to callers; this method only applies the supplied scope.
 func (s *Store) StatsProject(project string) (*Stats, error) {
+	return s.StatsProjectContext(context.Background(), project)
+}
+
+// StatsProjectContext returns aggregate counts for one project with cancellation.
+func (s *Store) StatsProjectContext(ctx context.Context, project string) (*Stats, error) {
 	project, _ = NormalizeProject(project)
 	if strings.TrimSpace(project) == "" {
 		return nil, fmt.Errorf("project is required")
 	}
-	return s.statsForProject(project)
+	return s.statsForProject(ctx, project)
 }
 
-func (s *Store) statsForProject(project string) (*Stats, error) {
-	stats, _, err := s.statsForProjectLimit(project, 0)
+func (s *Store) statsForProject(ctx context.Context, project string) (*Stats, error) {
+	stats, _, err := s.statsForProjectLimit(ctx, project, 0)
 	return stats, err
 }
 
@@ -6408,10 +6730,10 @@ func (s *Store) ContextStats(project string, maxProjects int) (*Stats, int, erro
 			return nil, 0, fmt.Errorf("project is required")
 		}
 	}
-	return s.statsForProjectLimit(project, maxProjects)
+	return s.statsForProjectLimit(context.Background(), project, maxProjects)
 }
 
-func (s *Store) statsForProjectLimit(project string, maxProjects int) (*Stats, int, error) {
+func (s *Store) statsForProjectLimit(ctx context.Context, project string, maxProjects int) (*Stats, int, error) {
 	stats := &Stats{}
 	args := []any{}
 	where := ""
@@ -6419,17 +6741,17 @@ func (s *Store) statsForProjectLimit(project string, maxProjects int) (*Stats, i
 		where = " WHERE LOWER(project) = ?"
 		args = append(args, project)
 	}
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM sessions"+where, args...).Scan(&stats.TotalSessions); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions"+where, args...).Scan(&stats.TotalSessions); err != nil {
 		return nil, 0, err
 	}
 	observationsFilter := ""
 	if project != "" {
 		observationsFilter = " AND LOWER(project) = ?"
 	}
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM observations WHERE deleted_at IS NULL"+observationsFilter, args...).Scan(&stats.TotalObservations); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM observations WHERE deleted_at IS NULL"+observationsFilter, args...).Scan(&stats.TotalObservations); err != nil {
 		return nil, 0, err
 	}
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM user_prompts"+where, args...).Scan(&stats.TotalPrompts); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM user_prompts"+where, args...).Scan(&stats.TotalPrompts); err != nil {
 		return nil, 0, err
 	}
 
@@ -6450,7 +6772,7 @@ func (s *Store) statsForProjectLimit(project string, maxProjects int) (*Stats, i
 		projectsQuery = "SELECT project, COUNT(*) OVER () FROM (" + projectsQuery + ") ORDER BY latest_created_at DESC LIMIT ?"
 		args = append(args, maxProjects)
 	}
-	rows, err := s.queryItHook(s.db, projectsQuery, args...)
+	rows, err := s.queryContextSection(ctx, s.db, projectsQuery, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -6490,6 +6812,11 @@ func (s *Store) statsForProjectLimit(project string, maxProjects int) (*Stats, i
 // The sync_enrolled_projects branch ensures a project enrolled via EnrollProject()
 // without any other data is still recognized (JC1).
 func (s *Store) ProjectExists(name string) (bool, error) {
+	return s.ProjectExistsContext(context.Background(), name)
+}
+
+// ProjectExistsContext supports cancellation while validating a project.
+func (s *Store) ProjectExistsContext(ctx context.Context, name string) (bool, error) {
 	// Use LOWER(project) = ? so legacy data stored with mixed-case names
 	// (created before project normalization was enforced on writes) is found
 	// when queried with the current normalized (lowercase) name. The caller
@@ -6505,7 +6832,7 @@ SELECT 1 FROM (
   SELECT project FROM sync_enrolled_projects WHERE LOWER(project) = ?
 ) LIMIT 1`
 	var dummy int
-	err := s.db.QueryRow(query, name, name, name, name).Scan(&dummy)
+	err := s.db.QueryRowContext(ctx, query, name, name, name, name).Scan(&dummy)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
@@ -6568,6 +6895,11 @@ func (s *Store) FormatContext(project, scope string) (string, error) {
 // markdown block for the given project/scope, honoring the per-section caps
 // and Compact rendering in opts. See ContextOptions for the cap convention.
 func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOptions) (string, error) {
+	return s.FormatContextWithOptionsContext(context.Background(), project, scope, opts)
+}
+
+// FormatContextWithOptionsContext honors cancellation for all reads used to build context.
+func (s *Store) FormatContextWithOptionsContext(ctx context.Context, project, scope string, opts ContextOptions) (string, error) {
 	var (
 		sessions     []SessionSummary
 		pinned       []Observation
@@ -6581,7 +6913,7 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 		if limit == 0 {
 			limit = 5
 		}
-		if sessions, err = s.RecentSessions(project, limit); err != nil {
+		if sessions, err = s.recentSessions(ctx, project, limit); err != nil {
 			return "", err
 		}
 	}
@@ -6597,7 +6929,7 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 				limit = byteLimit
 			}
 		}
-		if pinned, err = s.pinnedObservationsLimit(project, scope, limit, opts.Compact); err != nil {
+		if pinned, err = s.pinnedObservationsLimit(ctx, project, scope, limit, opts.Compact); err != nil {
 			return "", err
 		}
 	}
@@ -6608,7 +6940,7 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 		if s.contextHistoryNow != nil {
 			now = s.contextHistoryNow().UTC()
 		}
-		observations, olderGroups, err = s.contextHistory(project, scope, opts.Observations, now, opts.Compact)
+		observations, olderGroups, err = s.contextHistory(ctx, project, scope, opts.Observations, now, opts.Compact)
 		if err != nil {
 			return "", err
 		}
@@ -6620,7 +6952,7 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 		if limit == 0 {
 			limit = s.cfg.MaxContextResults
 		}
-		if observations, err = s.recentUnpinnedObservations(project, scope, limit, opts.Compact); err != nil {
+		if observations, err = s.recentUnpinnedObservations(ctx, project, scope, limit, opts.Compact); err != nil {
 			return "", err
 		}
 	}
@@ -6630,7 +6962,7 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 		if limit == 0 {
 			limit = 10
 		}
-		if prompts, err = s.RecentPrompts(project, limit); err != nil {
+		if prompts, err = s.recentPrompts(ctx, project, limit); err != nil {
 			return "", err
 		}
 	}
@@ -6734,27 +7066,27 @@ func truncateUTF8Prefix(s string, maxBytes int) string {
 
 // FormatCompactionContext returns runtime context that is strictly limited to
 // one persisted session. The session's project is derived from the store and
-// is never supplied by the caller.
-func (s *Store) FormatCompactionContext(sessionID string) (string, error) {
-	session, err := s.GetSession(sessionID)
+// is never supplied by the caller. All reads honor ctx.
+func (s *Store) FormatCompactionContext(ctx context.Context, sessionID string) (string, error) {
+	session, err := s.GetSessionContext(ctx, sessionID)
 	if err != nil {
 		return "", err
 	}
 
 	project, _ := NormalizeProject(session.Project)
 	var observationCount int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE session_id = ? AND LOWER(project) = ? AND deleted_at IS NULL`, session.ID, project).Scan(&observationCount); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM observations WHERE session_id = ? AND LOWER(project) = ? AND deleted_at IS NULL`, session.ID, project).Scan(&observationCount); err != nil {
 		return "", err
 	}
-	pinned, err := s.compactionObservations(session.ID, project, true, 0)
+	pinned, err := s.compactionObservations(ctx, session.ID, project, true, 0)
 	if err != nil {
 		return "", err
 	}
-	observations, err := s.compactionObservations(session.ID, project, false, s.cfg.MaxContextResults)
+	observations, err := s.compactionObservations(ctx, session.ID, project, false, s.cfg.MaxContextResults)
 	if err != nil {
 		return "", err
 	}
-	prompts, err := s.compactionPrompts(session.ID, project, 10)
+	prompts, err := s.compactionPrompts(ctx, session.ID, project, 10)
 	if err != nil {
 		return "", err
 	}
@@ -9915,7 +10247,12 @@ type ProjectNameCount struct {
 // ListProjectNames returns all distinct project names from observations,
 // ordered alphabetically. Used for fuzzy matching and consolidation.
 func (s *Store) ListProjectNames() ([]string, error) {
-	rows, err := s.queryItHook(s.db,
+	return s.ListProjectNamesContext(context.Background())
+}
+
+// ListProjectNamesContext supports cancellation while reading project names.
+func (s *Store) ListProjectNamesContext(ctx context.Context) ([]string, error) {
+	rows, err := s.queryContextSection(ctx, s.db,
 		`SELECT DISTINCT project FROM observations
 		 WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL
 		 ORDER BY project`,
@@ -10682,13 +11019,17 @@ func (s *Store) withWriteTimings(timings *WriteTimings, fn func(tx *sql.Tx) erro
 // modernc.org/sqlite v1.45.0 maps ReadOnly to deferred BEGIN, overriding
 // storeDSN's _txlock=immediate. Read-only planners therefore do not reserve a
 // writer lock; writable paths continue to use withTx.
-func (s *Store) withReadTx(fn func(tx *sql.Tx) error) (err error) {
-	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+func (s *Store) withReadTx(fn func(tx *sql.Tx) error) error {
+	return s.withReadTxContext(context.Background(), fn)
+}
+
+func (s *Store) withReadTxContext(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && (!errors.Is(rollbackErr, sql.ErrTxDone) || ctx.Err() == nil) {
 			if err != nil {
 				err = errors.Join(err, rollbackErr)
 			} else {
@@ -10719,13 +11060,19 @@ func isRetryableSQLiteLockError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) {
-		primaryCode := sqliteErr.Code() & 0xff
+	if primaryCode, ok := sqlitePrimaryErrorCode(err); ok {
 		return primaryCode == sqlitePrimaryBusy || primaryCode == sqlitePrimaryLocked
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "database is busy") || strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "sqlite_locked")
+}
+
+func sqlitePrimaryErrorCode(err error) (int, bool) {
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		return sqliteErr.Code() & 0xff, true
+	}
+	return 0, false
 }
 
 func (s *Store) createSessionTx(tx *sql.Tx, id, project, directory, mode string) error {

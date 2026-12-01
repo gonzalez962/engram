@@ -14,6 +14,7 @@ import (
 	"time"
 
 	projectpkg "github.com/Gentleman-Programming/engram/v3/internal/project"
+	"github.com/Gentleman-Programming/engram/v3/internal/setup"
 )
 
 // claudeEngramWriteAndSessionTools is the complete set of Engram MCP tools
@@ -68,8 +69,17 @@ func cmdHook(args []string) {
 		cmdResolveHookProject()
 		return
 	}
+	if len(args) == 2 && args[0] == "codex-resolve" && args[1] == "--local-compaction" {
+		if hookUsesClientProject() || strings.TrimSpace(os.Getenv("ENGRAM_SOCKET")) != "" {
+			fmt.Fprintln(os.Stderr, "local compaction requires the implicit TCP endpoint")
+			exitFunc(2)
+			return
+		}
+		cmdCodexLifecycle(args[0], true)
+		return
+	}
 	if len(args) == 1 && (args[0] == "codex-register" || args[0] == "codex-resolve" || args[0] == "codex-session-end") {
-		cmdCodexLifecycle(args[0])
+		cmdCodexLifecycle(args[0], false)
 		return
 	}
 	if len(args) == 1 && args[0] == "codex-user-prompt-submit" {
@@ -84,8 +94,25 @@ func cmdHook(args []string) {
 		cmdClaudeSessionContext()
 		return
 	}
-	if len(args) != 1 || (args[0] != "claude-pre-tool-use" && args[0] != "codex-pre-tool-use") {
-		fmt.Fprintln(os.Stderr, "usage: engram hook claude-pre-tool-use|claude-bind-session|claude-session-context|codex-pre-tool-use|codex-user-prompt-submit|resolve-hook-project")
+	if len(args) == 2 && args[0] == "claude-session-context" {
+		switch args[1] {
+		case "--check":
+			fmt.Println("claude-register-context-v1")
+			return
+		case "--receipt":
+			cmdClaudeRegistrationReceipt()
+			return
+		}
+	}
+	if len(args) > 0 && args[0] == "claude-windows-user-prompt-submit" &&
+		(len(args) == 1 || (len(args) == 2 && args[1] == "--check")) {
+		cmdClaudeWindowsUserPromptSubmit(len(args) == 2)
+		return
+	}
+	extendedGuard := runtime.GOOS == "windows" && len(args) == 2 &&
+		args[0] == "claude-pre-tool-use" && args[1] == setup.ClaudeWindowsExtendedGuardArg
+	if !extendedGuard && (len(args) != 1 || (args[0] != "claude-pre-tool-use" && args[0] != "codex-pre-tool-use")) {
+		fmt.Fprintln(os.Stderr, "usage: engram hook claude-pre-tool-use|claude-bind-session|claude-session-context|claude-windows-user-prompt-submit|codex-pre-tool-use|codex-user-prompt-submit|resolve-hook-project")
 		exitFunc(1)
 		return
 	}
@@ -103,6 +130,8 @@ func cmdHook(args []string) {
 		if err == nil {
 			response = guardCodexPreToolUse(input)
 		}
+	} else if err == nil && extendedGuard {
+		response = guardClaudePreToolUseWithin(input, setup.ClaudeWindowsExtendedGuardConfirmation)
 	} else if err == nil {
 		response = guardClaudePreToolUse(input)
 	}
@@ -120,6 +149,10 @@ func runningUnderPi() bool {
 // guardClaudePreToolUse confirms the host session before binding a mutating tool.
 // Read-only and non-Engram calls never contact the server.
 func guardClaudePreToolUse(input []byte) []byte {
+	return guardClaudePreToolUseWithin(input, hookSessionConfirmationBudget())
+}
+
+func guardClaudePreToolUseWithin(input []byte, budget time.Duration) []byte {
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(input, &payload) != nil || payload == nil {
 		return claudePreToolUseDeny("malformed authoritative Claude hook input")
@@ -151,7 +184,7 @@ func guardClaudePreToolUse(input []byte) []byte {
 	if !idOK || !cwdOK {
 		return claudePreToolUseDeny("Claude " + errHookSessionUnconfirmed.Error())
 	}
-	effective, err := confirmHookSession(id, cwd, true)
+	effective, err := confirmHookSessionWithin(id, cwd, true, runtime.GOOS, budget)
 	if err != nil {
 		return hookSessionConfirmationDeny("Claude", err)
 	}
@@ -180,17 +213,8 @@ func hookSessionConfirmationDeny(agent string, err error) []byte {
 	return claudePreToolUseDeny(agent + " " + err.Error())
 }
 
-// confirmHookSession returns the session ID writes must use: the host ID, or
+// confirmHookSessionWithin returns the session ID writes must use: the host ID, or
 // the live continuation that SessionStart registered after a resume (#1624).
-func confirmHookSession(id, cwd string, projectOwned bool) (effective string, confirmationErr error) {
-	return confirmHookSessionForPlatform(id, cwd, projectOwned, runtime.GOOS)
-}
-
-// Keep the platform seam private; production always supplies runtime.GOOS.
-func confirmHookSessionForPlatform(id, cwd string, projectOwned bool, platform string) (effective string, confirmationErr error) {
-	return confirmHookSessionWithin(id, cwd, projectOwned, platform, hookSessionConfirmationBudget())
-}
-
 func confirmHookSessionWithin(id, cwd string, projectOwned bool, platform string, budget time.Duration) (effective string, confirmationErr error) {
 	base, client := hookEndpointClient("")
 	if base == "" {
@@ -206,7 +230,7 @@ func confirmHookSessionWithin(id, cwd string, projectOwned bool, platform string
 		cancel()
 	}()
 	if strings.TrimSpace(os.Getenv("ENGRAM_URL")) == "" {
-		identityErr := confirmHookLocalIdentity(ctx, client, base)
+		identityErr := confirmHookLocalIdentity(ctx, client, base, platform)
 		if identityErr != nil && hookLocalRecoveryEligible(platform, base, base+"/health", identityErr) {
 			if recovered := recoverHookLocalServer(ctx, client, base); recovered != nil {
 				return "", identityErr
@@ -235,14 +259,14 @@ func confirmHookSessionWithin(id, cwd string, projectOwned bool, platform string
 		}
 		return continuation, nil
 	}
-	project := session.Project
+	selection := hookProjectSelection{name: session.Project}
 	if !known {
 		var resolutionErr error
-		if project, resolutionErr = hookResolveCwdProject(ctx, client, base, cwd); resolutionErr != nil {
+		if selection, resolutionErr = hookResolveCwdProject(ctx, client, base, cwd); resolutionErr != nil {
 			return "", resolutionErr
 		}
 	}
-	if err := hookRegisterSession(ctx, client, base, id, project, cwd, projectOwned); err != nil {
+	if err := hookRegisterSession(ctx, client, base, id, selection, cwd, projectOwned); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -276,7 +300,7 @@ func hookLiveContinuation(ctx context.Context, client *http.Client, base string,
 		resolved.Status != "resolved" || resolved.ResumedFrom != root.ID || !codexContinuation(resolved.ID, root.ID) {
 		return "", false
 	}
-	if err := hookRegisterSession(ctx, client, base, resolved.ID, root.Project, root.Directory, root.OwnershipMode == "project_owned"); err != nil {
+	if err := hookRegisterSession(ctx, client, base, resolved.ID, hookProjectSelection{name: root.Project}, root.Directory, root.OwnershipMode == "project_owned"); err != nil {
 		return "", false
 	}
 	return resolved.ID, true
@@ -352,43 +376,57 @@ func hookUsesClientProject() bool {
 	return strings.TrimSpace(os.Getenv("ENGRAM_URL")) != ""
 }
 
+type hookProjectSelection struct {
+	name   string
+	source string
+}
+
+// registrationFields carries the original local resolution as advisory evidence.
+func (p hookProjectSelection) registrationFields(id, cwd string) map[string]any {
+	fields := map[string]any{"id": id, "project": p.name, "directory": cwd}
+	if p.source != "" {
+		fields["registration_project_source"] = p.source
+	}
+	return fields
+}
+
 // hookResolveCwdProject derives first-registration identity on the client when
 // explicitly connected to an external endpoint. Local defaults retain server
 // resolution. Both paths share the caller's existing confirmation deadline.
-func hookResolveCwdProject(ctx context.Context, client *http.Client, base, cwd string) (string, error) {
+func hookResolveCwdProject(ctx context.Context, client *http.Client, base, cwd string) (hookProjectSelection, error) {
 	if hookUsesClientProject() {
 		result, err := projectpkg.InspectLocalProject(ctx, cwd)
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return hookProjectSelection{}, ctx.Err()
 			}
-			return "", errHookSessionUnconfirmed
+			return hookProjectSelection{}, errHookSessionUnconfirmed
 		}
-		return result.Project, nil
+		return hookProjectSelection{name: result.Project}, nil
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/project/current?cwd="+url.QueryEscape(cwd), nil)
 	if err != nil {
-		return "", errHookSessionUnconfirmed
+		return hookProjectSelection{}, errHookSessionUnconfirmed
 	}
 	response, err := client.Do(request)
 	if err != nil || response == nil {
-		return "", errHookSessionUnconfirmed
+		return hookProjectSelection{}, errHookSessionUnconfirmed
 	}
 	defer func() { _ = response.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(response.Body, hookDenialBodyLimit))
 	if err != nil {
-		return "", errHookSessionUnconfirmed
+		return hookProjectSelection{}, errHookSessionUnconfirmed
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", hookResolutionDenial(body)
+		return hookProjectSelection{}, hookResolutionDenial(body)
 	}
-	project, ok := codexProjectAuthority(body)
+	selection, ok := codexProjectAuthority(body)
 	if !ok {
 		// A resolvable-looking answer without a usable project carries an
 		// error_hint (for example an ambiguous cwd); name that cause too.
-		return "", hookResolutionDenial(body)
+		return hookProjectSelection{}, hookResolutionDenial(body)
 	}
-	return project, nil
+	return selection, nil
 }
 
 // hookDenialBodyLimit bounds how much of an error body the hook parses; error
@@ -428,8 +466,8 @@ func (e *hookDenialError) Unwrap() error { return e.cause }
 
 func (e *hookDenialError) Error() string { return e.message }
 
-func hookRegisterSession(ctx context.Context, client *http.Client, base, id, project, cwd string, projectOwned bool) error {
-	registration := map[string]string{"id": id, "project": project, "directory": cwd}
+func hookRegisterSession(ctx context.Context, client *http.Client, base, id string, selection hookProjectSelection, cwd string, projectOwned bool) error {
+	registration := selection.registrationFields(id, cwd)
 	if projectOwned {
 		registration["ownership_mode"] = "project_owned"
 	}
@@ -544,14 +582,14 @@ func guardCodexPreToolUse(input []byte) []byte {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookSessionConfirmationBudget())
 	defer cancel()
-	effective, reason := runCodexLifecycleResult(ctx, "codex-resolve", input, codexHookURL())
-	if effective == "" {
+	resolved := runCodexLifecycleResult(ctx, "codex-resolve", input, codexHookURL(), false)
+	if resolved.SessionID == "" {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return hookSessionConfirmationDeny("Codex", ctx.Err())
 		}
-		return claudePreToolUseDeny(reason)
+		return claudePreToolUseDeny(resolved.reason)
 	}
-	payload["session_id"], _ = json.Marshal(effective)
+	payload["session_id"], _ = json.Marshal(resolved.SessionID)
 	bound, _ := json.Marshal(payload)
 	return transformCodexPreToolUse(bound)
 }

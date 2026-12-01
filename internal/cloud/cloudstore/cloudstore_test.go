@@ -443,6 +443,93 @@ func TestMutationEntrySignatureMatchesCanonicalChunkMutation(t *testing.T) {
 	}
 }
 
+func TestMutationEntrySignatureMatchesLegacyRoundTrip(t *testing.T) {
+	tests := []struct {
+		name, entity, key, op, payload string
+		valid                          bool
+	}{
+		{"opaque session upsert", " session ", " scheduled session ", " upsert ", `{"id":" scheduled session ","directory":" /fixture ","project":"old"}`, true},
+		{"opaque session delete", "session", " session ", "delete", `{"id":" session ","directory":"/old","deleted_at":" 2026-05-04 "}`, true},
+		{"legacy non-UTF-8 key", "session", " session-\xff\xfe ", "upsert", "{\"id\":\" session-\xff\xfe \",\"directory\":\"/fixture\"}", true},
+		{"distinct opaque keys", "session", "session", "upsert", `{"id":" session ","directory":"/fixture"}`, false},
+		{"derived observation key", "observation", "", "upsert", `{"sync_id":" obs ","session_id":" session ","type":"decision","title":" title ","content":" content ","scope":"project","review_after":{"z":0,"a":1}}`, true},
+		{"encoded prompt", " prompt ", " prompt ", " upsert ", `"{\"sync_id\":\"prompt\",\"session_id\":\"session\",\"content\":\" content \"}"`, true},
+		{"prompt delete", "prompt", " prompt ", "delete", `{"sync_id":"prompt","hard_delete":true}`, true},
+		{"relation upsert", "relation", " relation ", "upsert", `{"sync_id":"relation","source_id":"source","target_id":"target","relation":"supports","judgment_status":"judged","marked_by_actor":" agent ","marked_by_kind":" agent ","confidence":0.875}`, true},
+		{"invalid relation operation", "relation", "relation", "delete", `{"sync_id":"relation"}`, false},
+		{"malformed payload", "prompt", "prompt", "upsert", `{"sync_id":`, false},
+		{"absent payload", "prompt", "prompt", "upsert", "", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			const project = "source-project"
+			entry := MutationEntry{Project: " " + project + "\t", Entity: test.entity, EntityKey: test.key, Op: test.op, Payload: json.RawMessage(test.payload)}
+			payload := test.payload
+			if payload == "" {
+				payload = "{}"
+			}
+			doc := engramsync.ChunkData{Mutations: []store.SyncMutation{{
+				Project: project, Entity: strings.TrimSpace(test.entity),
+				EntityKey: mutationEntityKey(test.entity, test.key),
+				Op:        strings.TrimSpace(test.op), Payload: payload,
+			}}}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonical, legacyErr := chunkcodec.CanonicalizeForProject(raw, project)
+			got, gotErr := mutationEntrySignature(entry)
+			if (legacyErr == nil) != test.valid || (gotErr == nil) != test.valid {
+				t.Fatalf("valid=%t, legacy error=%v, signature error=%v", test.valid, legacyErr, gotErr)
+			}
+			if !test.valid {
+				return
+			}
+			chunk, err := parseChunkData(canonical)
+			if err != nil || len(chunk.Mutations) != 1 {
+				t.Fatalf("expected a canonical mutation, got %d: %v", len(chunk.Mutations), err)
+			}
+			want, err := syncMutationSignature(chunk.Mutations[0])
+			if err != nil || want != got {
+				t.Fatalf("signature mismatch\ngot  %q\nwant %q\nerror: %v", got, want, err)
+			}
+		})
+	}
+}
+
+func TestSyncMutationSignaturePreservesCanonicalBytes(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{"normalize keys", `{"b":3, "a":1, "b":2}`, `{"a":1,"b":2}`},
+		{"valid number outside float64", `{"z":1e500, "a":2}`, `{"z":1e500, "a":2}`},
+		{"invalid JSON", `{"z":`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := syncMutationSignature(store.SyncMutation{
+				Project:   " fixture ",
+				Entity:    " session ",
+				EntityKey: " padded ",
+				Op:        " upsert ",
+				Payload:   tc.payload,
+			})
+			if tc.want == "" {
+				if err == nil || err.Error() != "payload is not valid JSON" || got != "" {
+					t.Fatalf("signature = %q, %v, want invalid JSON", got, err)
+				}
+				return
+			}
+			want := strings.Join([]string{"fixture", "session", " padded ", "upsert", tc.want}, "\x00")
+			if err != nil || got != want {
+				t.Fatalf("signature = %q, %v, want %q", got, err, want)
+			}
+		})
+	}
+}
+
 func TestNormalizeJSONCanonicalizesEquivalentPayloads(t *testing.T) {
 	a := []byte(`{"a":1,"b":[2,3]}`)
 	b := []byte("{\n  \"b\": [2,3], \"a\":1\n}")
@@ -546,14 +633,18 @@ func TestCollectSessionIDsIncludesChunkSessionsAndMutationSessions(t *testing.T)
 			{"entity":"session","entity_key":"s-2","op":"upsert","payload":"{\"id\":\"s-2\",\"directory\":\"/tmp/s-2\"}"},
 			{"entity":"session","entity_key":"s-3","op":"upsert","payload":"\"{\\\"id\\\":\\\"s-3\\\",\\\"directory\\\":\\\"/tmp/s-3\\\"}\""},
 			{"entity":"session","entity_key":"s-4","op":"upsert","payload":"{\"directory\":\"/tmp/s-4\"}"},
-			{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"session_id\":\"s-1\"}"}
+			{"entity":" session ","entity_key":" s-5 ","op":" ","payload":"{\"directory\":\"/tmp/s-5\"}"},
+			{"entity":"session","entity_key":"s-6","op":" upsert ","payload":"{\"directory\":\"/tmp/s-6\"}"},
+			{"entity":"session","entity_key":"ignored-delete","op":"delete","payload":"{\"id\":\"ignored-delete\"}"},
+			{"entity":"session","entity_key":"ignored-mismatch","op":"upsert","payload":"{\"id\":\"mismatched\",\"directory\":\"/tmp/mismatched\"}"},
+			{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"session_id\":\"not-a-session\"}"}
 		]
 	}`))
 
-	if len(sessionIDs) != 4 {
+	if len(sessionIDs) != 6 {
 		t.Fatalf("expected typed and mutation session IDs to dedupe, got %d: %+v", len(sessionIDs), sessionIDs)
 	}
-	for _, sessionID := range []string{"s-1", "s-2", "s-3", "s-4"} {
+	for _, sessionID := range []string{"s-1", "s-2", "s-3", "s-4", " s-5 ", "s-6"} {
 		if _, ok := sessionIDs[sessionID]; !ok {
 			t.Fatalf("expected session id %q from chunk session or mutation", sessionID)
 		}
@@ -1260,12 +1351,18 @@ func TestBackfillMutationChunksIsIdempotent(t *testing.T) {
 	if first.ChunksInserted != 1 {
 		t.Fatalf("expected first repair to insert one chunk, got %+v", first)
 	}
-	second, err := cs.BackfillMutationChunks(ctx, project, true)
+	var progress []string
+	second, err := cs.BackfillMutationChunksWithProgress(ctx, project, true, func(phase string, rows int) {
+		progress = append(progress, fmt.Sprintf("%s/%d", phase, rows))
+	})
 	if err != nil {
 		t.Fatalf("second BackfillMutationChunks: %v", err)
 	}
 	if second.ChunksPlanned != 0 || second.ChunksInserted != 0 || second.AlreadyMaterialized != 1 {
 		t.Fatalf("expected second repair to be noop, got %+v", second)
+	}
+	if !slices.Equal(progress, []string{"chunks/1", "journal/1"}) {
+		t.Errorf("repair progress = %v, want [chunks/1 journal/1]", progress)
 	}
 	if got := countCloudChunksForProject(t, cs, project); got != 1 {
 		t.Fatalf("expected no duplicate chunks after rerun, got %d", got)
@@ -1684,7 +1781,7 @@ func TestDashboardReadModelScopedFiltersAllowlistAcrossSurfaces(t *testing.T) {
 func TestDashboardQuerySurfacesReuseCachedReadModelUntilInvalidated(t *testing.T) {
 	loadCalls := 0
 	cs := &CloudStore{}
-	cs.dashboardReadModelLoad = func() (dashboardReadModel, error) {
+	cs.dashboardReadModelLoad = func(context.Context) (dashboardReadModel, error) {
 		loadCalls++
 		return dashboardReadModel{
 			projects:     []DashboardProjectRow{{Project: "proj-a", Chunks: 1, Sessions: 1, Observations: 1, Prompts: 1}},
@@ -1741,7 +1838,7 @@ func TestDashboardQuerySurfacesReuseCachedReadModelUntilInvalidated(t *testing.T
 func TestSetDashboardAllowedProjectsInvalidatesCachedReadModel(t *testing.T) {
 	loadCalls := 0
 	cs := &CloudStore{}
-	cs.dashboardReadModelLoad = func() (dashboardReadModel, error) {
+	cs.dashboardReadModelLoad = func(context.Context) (dashboardReadModel, error) {
 		loadCalls++
 		return dashboardReadModel{}, nil
 	}
